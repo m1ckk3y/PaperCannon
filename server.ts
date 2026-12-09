@@ -214,7 +214,7 @@ export function createApiApp(opts: ApiAppOptions = {}) {
   const pipeline = new MarketPipeline(settings, connectors, paper)
   const presets: PresetRecord[] = createDefaultPresets()
 
-  const apiToken = (opts.apiToken ?? process.env.ARBITRAGE_API_TOKEN ?? '').trim()
+  const apiToken = (opts.apiToken ?? '').trim()
   const rateLimitMax = opts.rateLimitPerMin ?? MAX_MUTATIONS_PER_MIN
   const mutationHits = new Map<string, number[]>()
 

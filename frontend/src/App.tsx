@@ -300,6 +300,7 @@ const SettingsDrawer = memo(function SettingsDrawer({
               <div className="preset-row">
                 <select
                   className="preset-select"
+                  aria-label="Settings preset"
                   value={selectValue}
                   onChange={(e) => {
                     setDeleteConfirm(null)
@@ -628,6 +629,7 @@ const SettingsDrawer = memo(function SettingsDrawer({
                     value={setMakerFees[ex] ?? ''}
                     onChange={(e) => onMakerFeeChange(ex, e.target.value)}
                     inputMode="decimal"
+                    aria-label={`${exchangeLabel(ex)} maker fee`}
                     title="maker fee (fraction)"
                   />
                   <input
@@ -637,6 +639,7 @@ const SettingsDrawer = memo(function SettingsDrawer({
                     value={setTakerFees[ex] ?? ''}
                     onChange={(e) => onTakerFeeChange(ex, e.target.value)}
                     inputMode="decimal"
+                    aria-label={`${exchangeLabel(ex)} taker fee`}
                     title="taker fee (fraction)"
                   />
                 </div>
@@ -947,7 +950,7 @@ export default function App() {
     try {
       const res = await fetch(`/api/paper/${endpoint}`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: body ? { 'Content-Type': 'application/json' } : undefined,
         body: body ? JSON.stringify(body) : undefined,
       })
       const data = await safeJson<{ detail?: string }>(res)
@@ -1293,7 +1296,7 @@ export default function App() {
       {/* Sticky Header with Net PnL */}
       <header className="sticky-header" role="banner">
         <div className="sticky-header__left">
-          <div className="sticky-header__brand">
+          <div className="topbar__brand">
             <span className="topbar__dot" aria-hidden="true" />
             <span className="topbar__title">PaperCannon</span>
             <span className="topbar__tag">paper</span>
@@ -1366,7 +1369,7 @@ export default function App() {
         <main className="layout__left">
           {/* Hero strip: current best opportunity + net PnL */}
           <div className="hero-row">
-          <section className="hero">
+          <section className={bestOpp ? 'hero' : 'hero hero--empty'}>
             {bestOpp ? (
               <>
                 <div className="hero__main">
@@ -1400,7 +1403,7 @@ export default function App() {
                 </div>
               </>
             ) : (
-              <div className="hero hero--empty">
+              <div className="hero__main">
                 <div className="hero__label">Best opportunity</div>
                 <div className="hero__value num">—</div>
                 <div className="hero__leg">
@@ -1704,7 +1707,7 @@ export default function App() {
         {/* Right column: Portfolio & Control (40%) */}
         <aside className="layout__right">
           {/* Paper trading status & controls */}
-          <section className="panel panel--sticky">
+          <section className="panel">
             <SectionHeading
               title="Paper trading"
               right={
@@ -1964,7 +1967,6 @@ export default function App() {
                     Transfer
                   </button>
                 </form>
-                {paperError && <div className="paper-controls__error">{paperError}</div>}
 
                 {state.paper.transfers?.length > 0 ? (
                   <div className="table-wrap">

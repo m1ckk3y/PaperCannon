@@ -210,7 +210,7 @@
 /* ---------- Two-column Layout ---------- */
 .layout {
   display: grid;
-  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1.38fr) minmax(0, 1fr);
   gap: 0;
   flex: 1 1 auto;
   min-height: 0;      /* allow children to scroll instead of stretching the page */
@@ -528,71 +528,30 @@
   font-size: 13px;
 }
 
-/* The three sidebar tables (Balances / Withdrawal fees / Rebalance moves) sit
-   in a ~592px panel; force a fixed layout so their columns distribute to the
-   panel width instead of overflowing off the right edge (nowrap + 7 columns
-   measured 620–646px vs a 592px panel). */
 .data-table--balances,
 .data-table--fees,
 .data-table--transfers {
-  table-layout: fixed;
   width: 100%;
-  /* The sidebar is ~526-590px wide but six/seven venue columns cannot fit
-     "SafeTrade" plus a full balance in 75-88px each. Below this minimum the
-     wrapper scrolls instead of printing "SAFETRAD…" and cutting six-figure
-     balances mid-digit. Vertical-only scrolling hid that entirely. */
-  min-width: 660px;
 }
 
-/* A sidebar table wider than its panel needs horizontal scroll, and the
-   wrapper must not clip it. */
 .table-wrap:has(> .data-table--balances),
 .table-wrap:has(> .data-table--fees),
 .table-wrap:has(> .data-table--transfers) {
   overflow-x: auto;
 }
 
-/* Six columns now share the ~592px panel. The network column gets the largest
-   share because its values are long identifiers ("binance_smart_chain"),
-   while Asset/Amount/Fee are short. */
-.data-table--transfers thead th:nth-child(1) { width: 13%; }
-.data-table--transfers thead th:nth-child(2) { width: 17%; }
-.data-table--transfers thead th:nth-child(3) { width: 17%; }
-.data-table--transfers thead th:nth-child(4) { width: 27%; }
-.data-table--transfers thead th:nth-child(5) { width: 13%; }
-.data-table--transfers thead th:nth-child(6) { width: 13%; }
-
 .data-table__net {
   font-size: 11px;
   text-align: left;
 }
 
-.data-table--balances th,
-.data-table--balances td,
-.data-table--fees th,
-.data-table--fees td,
-.data-table--transfers th,
-.data-table--transfers td {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-/* Numeric columns (venue + Total) align with their numbers. The header used
-   to stay left-aligned while the body was right-aligned, so every venue label
-   sat at the opposite edge from its column of figures; and with the narrow
-   fixed layout the badge itself got the cell's `ellipsis`, printing
-   "SafeTrad…". Centre-aligned headers over right-aligned numbers read as one
-   column instead of two misaligned ones. */
+.data-table--balances thead th.data-table__num,
 .data-table--fees thead th.data-table__num,
 .data-table--transfers thead th.data-table__num {
   text-align: right;
 }
 
-/* Venue badges in the narrow matrices: at 10px font the widest label
-   ("SafeTrade") still overflowed an 84px column once the cell's 8px gutters
-   were subtracted, and `text-overflow: ellipsis` printed "SafeTrad…". A 9px
-   font with tighter padding keeps the full name readable in the space that
-   the fixed layout actually gives each venue column. */
+.data-table--balances .ex-badge,
 .data-table--fees .ex-badge,
 .data-table--transfers .ex-badge {
   overflow: visible;
@@ -600,6 +559,7 @@
   font-size: 9px;
   padding: 1px 4px;
   letter-spacing: 0;
+  border-radius: 4px;
 }
 
 /* One horizontal gutter for every data table. Tickers used to run at 6px and
@@ -838,13 +798,13 @@
   gap: 8px;
   padding: 12px 18px;
   border-top: 1px solid var(--border);
-  max-width: 520px;
 }
 
 .ticker-add__input {
   flex: 1;
-  font-size: 14px;
-  padding: 9px 12px;
+  max-width: 440px;
+  font-size: 13px;
+  padding: 8px 12px;
   border-radius: var(--r-md);
   border: 1px solid var(--border);
   background: var(--bg);
@@ -928,31 +888,39 @@
   color: var(--red);
 }
 
-/* Balances: uses the shared cell gutter so it lines up with every other
-   table; the sidebar's width is handled by fixed layout + scroll, not by
-   squeezing only this table's padding. */
-.data-table--balances th,
-.data-table--balances td {
-  padding: 10px var(--cell-pad-x);
+.data-table--balances thead th,
+.data-table--balances tbody td {
+  padding: 9px 8px;
   font-size: 12px;
 }
 
-.data-table--balances .ex-badge {
-  font-size: 10px;
-  padding: 1px 5px;
-  border-radius: 4px;
+.data-table--balances thead th:first-child,
+.data-table--balances tbody td:first-child {
+  padding-left: 16px;
+}
+
+.data-table--balances thead th:last-child,
+.data-table--balances tbody td:last-child {
+  padding-right: 16px;
 }
 
 .data-table--balances tbody td {
   font-variant-numeric: tabular-nums;
 }
 
-/* Tickers: 5 venues + 2 toggle columns must fit the left column without
-   horizontal scroll — the badges/buttons below are kept compact for that
-   reason. Cell padding is NOT overridden here: it inherits the shared
-   --cell-pad-x gutter so this table lines up with Trades log / Recent
-   opportunities (measured: 14px still fits every label and toggle at
-   1280-1920px). */
+.panel--tickers .data-table thead th,
+.panel--tickers .data-table tbody td {
+  padding: 9px 8px;
+  font-size: 12px;
+}
+
+.panel--tickers .tk-cell__ask {
+  font-size: 10px;
+}
+
+.panel--tickers .tk-bps {
+  font-size: 12px;
+}
 
 .panel--tickers .data-table__ex .ex-badge {
   font-size: 9px;
@@ -1020,19 +988,32 @@
   opacity: 0.45;
 }
 
-/* Withdrawal fees: same cell metrics as Balances so all three sidebar tables
-   read as one system — no fixed layout, no squeezed first column. */
 .data-table--fees {
   font-size: 12px;
   width: 100%;
 }
 
-.data-table--fees th,
-.data-table--fees td {
-  padding: 10px var(--cell-pad-x);
+.data-table--fees thead th,
+.data-table--fees tbody td,
+.data-table--fees tfoot td {
+  padding: 9px 7px;
+  white-space: nowrap;
 }
 
-.data-table--fees tbody td {
+.data-table--fees thead th:first-child,
+.data-table--fees tbody td:first-child,
+.data-table--fees tfoot td:first-child {
+  padding-left: 16px;
+}
+
+.data-table--fees thead th:last-child,
+.data-table--fees tbody td:last-child,
+.data-table--fees tfoot td:last-child {
+  padding-right: 16px;
+}
+
+.data-table--fees tbody td,
+.data-table--fees tfoot td {
   font-variant-numeric: tabular-nums;
 }
 
@@ -1052,13 +1033,16 @@
 
 .data-table--fees tfoot td {
   border-top: 1px solid var(--border-strong);
+  background: var(--surface-2);
   color: var(--text-muted);
-  /* Must match the header/body cells, or every number in the Total row shifts
-     sideways by the difference. Uses the shared gutter variable so the footer
-     can never drift from thead/tbody again. */
-  padding: 11px var(--cell-pad-x);
+  font-weight: 600;
 }
 
+.data-table--fees tfoot td:first-child {
+  color: var(--text);
+}
+
+.data-table--fees tfoot td.data-table__grand,
 .data-table__grand {
   color: var(--amber);
 }
@@ -1137,14 +1121,21 @@
 /* The transfer form sits directly under the "Rebalance moves" heading; give it
    the same padding + divider as every other panel row (Balances, fees). */
 .paper-transfer--panel {
-  padding: 12px 18px;
+  padding: 12px 14px;
   border-bottom: 1px solid var(--border);
 }
 
-.paper-transfer__field {
-  width: 96px;
+.paper-transfer--panel .btn {
+  padding: 7px 12px;
   font-size: 12px;
-  padding: 7px 9px;
+}
+
+.paper-transfer__field {
+  flex: 1 1 70px;
+  min-width: 68px;
+  max-width: 110px;
+  font-size: 12px;
+  padding: 7px 8px;
   border-radius: var(--r-sm);
   border: 1px solid var(--border);
   background: var(--bg);
@@ -1156,18 +1147,20 @@
 select.paper-transfer__field {
   appearance: none;
   cursor: pointer;
-  padding-right: 24px;
+  padding-right: 22px;
   background-image: linear-gradient(45deg, transparent 50%, var(--text-muted) 50%),
     linear-gradient(135deg, var(--text-muted) 50%, transparent 50%);
-  background-position: calc(100% - 13px) center, calc(100% - 8px) center;
+  background-position: calc(100% - 12px) center, calc(100% - 7px) center;
   background-size: 5px 5px, 5px 5px;
   background-repeat: no-repeat;
+  flex: 0 1 auto;
   width: auto;
-  min-width: 92px;
+  min-width: 74px;
+  max-width: none;
 }
 
 select.paper-transfer__field--ex {
-  min-width: 108px;
+  min-width: 86px;
 }
 
 select.paper-transfer__field option {
@@ -1413,11 +1406,21 @@ select.paper-transfer__field option {
   align-items: center;
 }
 
-/* Transfers ("Rebalance moves"): same metrics as Balances/fees. */
-.data-table--transfers th,
-.data-table--transfers td {
-  padding: 10px var(--cell-pad-x);
+/* Transfers ("Rebalance moves"): same compact metrics as Balances/fees. */
+.data-table--transfers thead th,
+.data-table--transfers tbody td {
+  padding: 9px 8px;
   font-size: 12px;
+}
+
+.data-table--transfers thead th:first-child,
+.data-table--transfers tbody td:first-child {
+  padding-left: 16px;
+}
+
+.data-table--transfers thead th:last-child,
+.data-table--transfers tbody td:last-child {
+  padding-right: 16px;
 }
 
 .data-table--transfers tbody td {
