@@ -1,89 +1,91 @@
 # PaperCannon — cross-exchange arbitrage bot (paper trading)
 
-Межбиржевой крипто-арбитражный бот, который собирает тикеры и стаканы с публичных эндпоинтов бирж,
-считает чистый спред между парами бирж с учётом комиссий и слиппеджа, после чего исполняет сделки с полным учётом издержек
-(включая сетевые комиссии за вывод).
+**English** | [Русский](README.ru.md)
 
-## Стек
+A cross-exchange crypto arbitrage bot that collects tickers and order books from
+public exchange endpoints, computes the net spread between exchange pairs taking
+fees and slippage into account, and then executes trades with full cost
+accounting (including network withdrawal fees).
+
+## Stack
 
 - Python 3.14, asyncio, FastAPI, SQLAlchemy + SQLite (async, aiosqlite)
-- Фронтенд: React + TypeScript + Vite (тёмная/светлая тема, переключение в шапке)
+- Frontend: React + TypeScript + Vite (dark/light theme, toggle in the header)
 
-## Биржи
+## Exchanges
 
-`Kraken`, `Gate.io`, `SafeTrade`, `LBank`, `BigONE`, `Bybit` — только публичные
-эндпоинты (тикеры/стакан), ключи не нужны. Каждая биржа реализована как
-`ExchangeConnector` с методами `get_ticker`, `get_orderbook`,
-`get_balances`, `watch_ticks`.
+`Kraken`, `Gate.io`, `SafeTrade`, `LBank`, `BigONE`, `Bybit` — public endpoints
+only (tickers/order books), no API keys required. Each exchange is implemented
+as an `ExchangeConnector` with `get_ticker`, `get_orderbook`, `get_balances`,
+and `watch_ticks` methods.
 
-Формат пар: Kraken `BTC/USDT` (нативные USDT-пары), Gate `BTC_USDT`,
-SafeTrade `btcusdt` (lowercase, без разделителя), LBank `btc_usdt`
+Pair formats: Kraken `BTC/USDT` (native USDT pairs), Gate `BTC_USDT`,
+SafeTrade `btcusdt` (lowercase, no separator), LBank `btc_usdt`
 (lowercase, underscore), BigONE `BTC-USDT` (hyphen), Bybit `BTCUSDT`
-(uppercase, без разделителя). Пары, которых нет на
-конкретной бирже, корректно пропускаются —
-коннектор не падает.
+(uppercase, no separator). Pairs that a given exchange does not list are
+skipped cleanly — the connector does not crash.
 
 
-## Структура
+## Layout
 
 ```
 backend/
   app/
-    main.py            # FastAPI-приложение, lifespan, все HTTP-эндпоинты
-    config.py          # настройки из env / YAML + карты сетей и комиссий
+    main.py            # FastAPI app, lifespan, all HTTP endpoints
+    config.py          # settings from env / YAML + network and fee maps
     db.py              # async engine + session
-    models.py          # таблицы ticks, opportunities, symbols, paper_*, settings, setting_presets
-    schemas.py         # Pydantic-модели Tick / OrderBook / Spread
+    models.py          # tables: ticks, opportunities, symbols, paper_*, settings, setting_presets
+    schemas.py         # Pydantic models Tick / OrderBook / Spread
     exchanges/
-      base.py          # абстрактный ExchangeConnector (+ ретраи, stale, таймауты)
-      kraken.py        # Kraken (публичные эндпоинты)
-      gate.py          # Gate.io (публичные эндпоинты)
-      safetrade.py     # SafeTrade (публичный Peatio API)
-      lbank.py         # LBank (v2 REST; ticker без bid/ask -> depth)
-      bigone.py        # BigONE (v3 REST; depth по /asset_pairs/{pair}/depth)
-      bybit.py         # Bybit (v5 REST; ошибки в теле, стакан в key b/a)
+      base.py          # abstract ExchangeConnector (+ retries, stale, timeouts)
+      kraken.py        # Kraken (public endpoints)
+      gate.py          # Gate.io (public endpoints)
+      safetrade.py     # SafeTrade (public Peatio API)
+      lbank.py         # LBank (v2 REST; ticker without bid/ask -> depth)
+      bigone.py        # BigONE (v3 REST; depth via /asset_pairs/{pair}/depth)
+      bybit.py         # Bybit (v5 REST; errors in body, book in keys b/a)
     market/
-      aggregator.py    # тики со всех коннекторов в единый пул
-      symbols.py       # канонические пары + маппинг на форматы бирж
-      fees.py          # расчёт чистого спреда (taker-комиссии, слиппедж)
+      aggregator.py    # ticks from all connectors into a single pool
+      symbols.py       # canonical pairs + mapping to exchange formats
+      fees.py          # net spread computation (taker fees, slippage)
     engine/
-      scanner.py       # подписка на агрегатор, логирование возможностей
-      spread.py        # сравнение пар бирж, ранжирование по net_bps
-      paper.py         # paper-движок: сделки, инвентарь, ребаланс, PnL, гейты
+      scanner.py       # subscribes to the aggregator, logs opportunities
+      spread.py        # compares exchange pairs, ranks by net_bps
+      paper.py         # paper engine: trades, inventory, rebalance, PnL, gates
   tests/
-    test_networks.py       # маршруты перевода между биржами
-    test_pnl_stop.py       # остановка по PnL
-    test_rebalance_loop.py # цикл ребаланса
+    test_networks.py       # transfer routes between exchanges
+    test_pnl_stop.py       # stop on PnL drawdown
+    test_rebalance_loop.py # rebalance loop
 frontend/
   src/
-    App.tsx          # дашборд, настройки, таблицы
-    App.css          # стили
-    index.css        # переменные тем
-    theme.ts         # применение темы
-    types.ts         # типы ответа /api/state
+    App.tsx          # dashboard, settings, tables
+    App.css          # styles
+    index.css        # theme variables
+    theme.ts         # theme application
+    types.ts         # types for the /api/state response
 ```
 
 ## HTTP API
 
-| Метод | Путь | Назначение |
+| Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/health` | Проверка живости |
-| `GET` | `/api/state` | Полный снимок: тики, спреды, возможности, paper-состояние, настройки |
-| `GET` / `POST` / `DELETE` | `/api/symbols` | Управление watchlist |
-| `PATCH` | `/api/settings` | Живое изменение любых настроек (редактируемые — персистятся в таблицу `settings`) |
-| `GET` / `POST` | `/api/settings/presets` | Список / сохранение пресетов настроек |
-| `POST` | `/api/settings/presets/activate` | Активировать пресет (применить его настройки) |
-| `DELETE` | `/api/settings/presets/{name}` | Удалить пресет |
-| `POST` | `/api/paper/pause` / `resume` | Пауза/возобновление исполнения |
-| `POST` | `/api/paper/rebalance` | Принудительный ребаланс |
-| `POST` | `/api/paper/trading-toggle` | Вкл/выкл торговлю по паре или бирже |
-| `POST` | `/api/paper/transfer` | Ручной перевод между биржами |
-| `POST` | `/api/paper/reset` | Сброс сделок, балансов, комиссий и PnL |
+| `GET` | `/health` | Liveness check |
+| `GET` | `/api/state` | Full snapshot: ticks, spreads, opportunities, paper state, settings |
+| `GET` / `POST` / `DELETE` | `/api/symbols` | Watchlist management |
+| `PATCH` | `/api/settings` | Live update of any setting (editable ones are persisted to the `settings` table) |
+| `GET` / `POST` | `/api/settings/presets` | List / save settings presets |
+| `POST` | `/api/settings/presets/activate` | Activate a preset (apply its settings) |
+| `DELETE` | `/api/settings/presets/{name}` | Delete a preset |
+| `POST` | `/api/paper/pause` / `resume` | Pause/resume execution |
+| `POST` | `/api/paper/rebalance` | Force a rebalance |
+| `POST` | `/api/paper/trading-toggle` | Enable/disable trading for a pair or an exchange |
+| `POST` | `/api/paper/transfer` | Manual transfer between exchanges |
+| `POST` | `/api/paper/reset` | Reset trades, balances, fees, and PnL |
 
-## Watchlist (динамические пары)
+## Watchlist (dynamic pairs)
 
-Список наблюдаемых пар можно менять на лету — из дашборда (панель
-«Watchlist») или через API:
+The list of watched pairs can be changed on the fly — from the dashboard
+("Watchlist" panel) or via the API:
 
 ```bash
 curl -X POST http://127.0.0.1:8000/api/symbols \
@@ -91,12 +93,12 @@ curl -X POST http://127.0.0.1:8000/api/symbols \
 curl -X DELETE 'http://127.0.0.1:8000/api/symbols?symbol=DOGE%2FUSDT'
 ```
 
-Ввод нормализуется (`doge-usdt`, `DOGE_USDT`, `DOGEUSDT` → `DOGE/USDT`),
-валидация — только буквы/цифры. Список персистится в SQLite (таблица
-`symbols`) и переживает рестарт; коннекторы подхватывают новые пары на
-следующем цикле опроса без перезапуска пайплайна.
+Input is normalized (`doge-usdt`, `DOGE_USDT`, `DOGEUSDT` → `DOGE/USDT`);
+validation allows letters/digits only. The list is persisted in SQLite (the
+`symbols` table) and survives a restart; connectors pick up new pairs on the
+next polling cycle without restarting the pipeline.
 
-## Отключение биржи или пары
+## Disabling an exchange or a pair
 
 `POST /api/paper/trading-toggle`:
 
@@ -107,165 +109,168 @@ curl -X POST http://127.0.0.1:8000/api/paper/trading-toggle \
   -H 'Content-Type: application/json' -d '{"kind":"symbol","key":"SOL/USDT","enabled":false}'
 ```
 
-Отключённая биржа/пара **не засеивается** при старте и при ресете, не
-сканируется сканером (для пар — `scanner.drop_symbol`) и не участвует в
-исполнении. Состояние переключателей сохраняется в SQLite через
-`persist_switches()` и переживает рестарт процесса.
+A disabled exchange/pair is **not seeded** on start or reset, is not scanned by
+the scanner (for pairs — `scanner.drop_symbol`), and takes no part in execution.
+Switch state is persisted to SQLite via `persist_switches()` and survives a
+process restart.
 
-## Сеть перевода: главное про комиссии
+## Transfer network: the essentials about fees
 
-Перевод между биржами возможен только по сети, которую отправитель умеет
-**выводить**, а получатель — **принимать**. Эти множества не совпадают:
-BigONE принимает USDT-депозит по Solana, но вывести по ней не может; LBank
-принимает TON и AVAX-C, а вывод по ним закрыт. Поэтому маршрут считается как
-пересечение «вывод отправителя ∩ депозит получателя», а не по списку сетей
-отправителя — иначе получаются маршруты, которые контрагент физически не
-примет, и переплата на остальных.
+A transfer between exchanges is only possible over a network that the sender can
+**withdraw** on and the receiver can **deposit** on. These sets do not match:
+BigONE accepts a USDT deposit over Solana but cannot withdraw over it; LBank
+accepts TON and AVAX-C while withdrawal over them is closed. The route is
+therefore computed as the intersection of "sender withdrawal ∩ receiver
+deposit", not from the sender's network list — otherwise you get routes the
+counterparty physically cannot accept, plus overpayment on the rest.
 
-Полная карта лежит в `backend/app/config.py` → `paper_networks`:
+The full map lives in `backend/app/config.py` → `paper_networks`:
 
 ```
 paper_networks[exchange][asset][network] = {fee, min, wd, dep}
 ```
 
-`fee` и `min` — в единицах самого актива, `wd`/`dep` — открыт ли вывод и
-депозит по этой сети. Синонимы сетей (`bep20` ↔ `bsc` ↔ `binance_smart_chain`,
-`trc20` ↔ `tron`, `erc20` ↔ `eth` ↔ `ethereum`, `sol` ↔ `solana` …)
-приводятся к каноническому имени перед сравнением.
+`fee` and `min` are in units of the asset itself; `wd`/`dep` indicate whether
+withdrawal and deposit are open on that network. Network synonyms
+(`bep20` ↔ `bsc` ↔ `binance_smart_chain`, `trc20` ↔ `tron`, `erc20` ↔ `eth` ↔
+`ethereum`, `sol` ↔ `solana` …) are normalized to a canonical name before
+comparison.
 
-Перевод выбирает **самую дешёвую** допустимую сеть; при её отсутствии
-перевод отклоняется, а не проводится по выдуманной комиссии. В лог пишется
-фактически использованная сеть:
+A transfer picks the **cheapest** allowed network; if none exists, the transfer
+is rejected rather than carried out with an invented fee. The network actually
+used is written to the log:
 
 ```
 PAPER TRANSFER 50 USDT gate -> safetrade via trc20 (withdrawal fee 1.5)
 ```
 
-Эта же сеть видна в дашборде в таблице **Rebalance moves** (колонка
-`Network`) — то есть отображается реально применённый маршрут.
+The same network is visible in the dashboard under the **Rebalance moves**
+table (`Network` column) — i.e. it shows the route that was really applied.
 
 
-## Инварианты
+## Invariants
 
-- Никаких реальных ордеров — только paper engine.
-- Спред = `best_ask(A)` vs `best_bid(B)` минус обе taker-комиссии минус слиппедж.
-- Цены и объёмы — `Decimal`, не `float`.
-- Падение отдельной биржи деградирует в polling и помечается `stale`, цикл не падает.
-- Сделка не исполняется, если прибыльный объём в стакане меньше `min_trade_quote` —
-  микро-сделка не покроет фиксированные издержки.
+- No real orders — paper engine only.
+- Spread = `best_ask(A)` vs `best_bid(B)` minus both taker fees minus slippage.
+- Prices and volumes are `Decimal`, never `float`.
+- A single exchange failing degrades to polling and is marked `stale`; the loop does not crash.
+- A trade is not executed if the profitable volume in the book is below `min_trade_quote` —
+  a micro-trade will not cover the fixed costs.
 
 ## Settings
 
-Все настройки живые: дашборд шлёт `PATCH /api/settings`, движок применяет их
-на следующем цикле без перезапуска. `/api/state` отдаёт текущие значения.
+All settings are live: the dashboard sends `PATCH /api/settings` and the engine
+applies them on the next cycle without a restart. `/api/state` returns the
+current values.
 
-Настройки, которые редактируются в UI (`buffer_trades`, `target_trades`,
+Settings editable in the UI (`buffer_trades`, `target_trades`,
 `fee_ceiling_enabled`, `max_fee_to_margin`, `capital`, `base_seed_quote`,
-`notional_pct`), дополнительно **персистятся** в SQLite (таблица `settings`)
-и переживают рестарт процесса — без этого панель молча «забывала» бы
-изменения при каждом перезапуске.
+`notional_pct`) are additionally **persisted** to SQLite (the `settings` table)
+and survive a process restart — without this the panel would silently "forget"
+changes on every restart.
 
-### Presets (пресеты настроек)
+### Presets
 
-Дашборд умеет сохранять и применять именованные пресеты настроек (секция
-**Presets** в панели Settings). Пресет — это снимок всех редактируемых
-параметров (capital, notional_pct, buffer/target, fee ceiling и т.д.).
+The dashboard can save and apply named settings presets (the **Presets**
+section of the Settings panel). A preset is a snapshot of all editable
+parameters (capital, notional_pct, buffer/target, fee ceiling, etc.).
 
-| Действие | API-эндпоинт | Смысл |
+| Action | API endpoint | Meaning |
 |---|---|---|
-| Список | `GET /api/settings/presets` | Все пресеты и какой из них активен. Тот же список приходит в `/api/state` как `presets`. |
-| Сохранить/перезаписать | `POST /api/settings/presets` | Тело `{"name": "…", "settings": {…}}` — снапшот из текущих настроек. |
-| Активировать | `POST /api/settings/presets/activate` | Применяет сохранённые настройки пресета к движку (через тот же `patch_settings`, что и ручная правка), помечает пресет активным и персистит durable-подмножество. |
-| Удалить | `DELETE /api/settings/presets/{name}` | Удаляет пресет. |
+| List | `GET /api/settings/presets` | All presets and which one is active. The same list arrives in `/api/state` as `presets`. |
+| Save/overwrite | `POST /api/settings/presets` | Body `{"name": "…", "settings": {…}}` — a snapshot of the current settings. |
+| Activate | `POST /api/settings/presets/activate` | Applies the preset's saved settings to the engine (through the same `patch_settings` used for manual edits), marks the preset active, and persists the durable subset. |
+| Delete | `DELETE /api/settings/presets/{name}` | Deletes the preset. |
 
-Активация не требует повторной отправки настроек — достаточно `{"name":
-"seed-1000"}`. Фронтенд хранит один активный пресет за один раз (активация
-другого деактивирует предыдущий).
+Activation does not require resending the settings — `{"name": "seed-1000"}`
+is enough. The frontend keeps one active preset at a time (activating another
+deactivates the previous one).
 
-### Entry & sizing (вход и размер сделки)
+### Entry & sizing
 
-| Поле | API-ключ | Смысл |
+| Field | API key | Meaning |
 |---|---|---|
-| **Threshold (bps)** | `threshold_bps` | Минимальный net-спред, при котором сканер замечает возможность. 1 bps = 0.01%. К нему добавляется стоимость ребаланса, поэтому реальный порог входа выше (виден в блоке «Entry threshold»). |
-| **Trade size %** | `notional_pct` | Размер сделки как доля капитала на биржу: `notional = pct × capital`. Основной режим. Допустимо `(0, 0.5]` — выше 0.5 биржа истощается и сделки пропускаются. |
-| **Absolute notional** | `notional_abs` | Резервный фиксированный размер сделки в USDT. Используется, только если `Trade size %` пуст или 0. |
-| **Min fill (quote)** | `min_trade_quote` | Минимальный исполнимый объём в USDT. Если ликвидность стакана позволяет прибыльно провести меньше — сделка **пропускается**. |
-| **Liquidity depth** | `liquidity_depth` | Сколько уровней стакана читать при подборе размера сделки (20 = 20 уровней с каждой стороны). Больше — точнее VWAP, но больше запросов. |
-| **Cooldown (s)** | `cooldown` | Минимальный интервал между двумя исполнениями на одном маршруте. Без него устойчивый спред выстреливает сотни одинаковых сделок в секунду. |
+| **Threshold (bps)** | `threshold_bps` | Minimum net spread at which the scanner notices an opportunity. 1 bps = 0.01%. The rebalance cost is added on top, so the real entry threshold is higher (visible in the "Entry threshold" block). |
+| **Trade size %** | `notional_pct` | Trade size as a fraction of capital per exchange: `notional = pct × capital`. The main mode. `(0, 0.5]` is allowed — above 0.5 the exchange is drained and trades are skipped. |
+| **Absolute notional** | `notional_abs` | Fallback fixed trade size in USDT. Used only if `Trade size %` is empty or 0. |
+| **Min fill (quote)** | `min_trade_quote` | Minimum executable volume in USDT. If book liquidity allows a profitable trade only below this, the trade is **skipped**. |
+| **Liquidity depth** | `liquidity_depth` | How many book levels to read when sizing a trade (20 = 20 levels per side). More — more accurate VWAP, but more requests. |
+| **Cooldown (s)** | `cooldown` | Minimum interval between two executions on the same route. Without it a persistent spread fires hundreds of identical trades per second. |
 
-Подбор размера сделки идёт по реальному стакану: движок спускается по
-уровням, пока маршрут остаётся прибыльным, и берёт максимум в пределах
-целевого объёма. Если прибыльного объёма нет вовсе — пропуск с записью
-`PAPER SKIP … no profitable fill within book`; обрезка ниже `min_trade_quote`
-отклоняется отдельной причиной `fillable X quote < min Y`.
+Trade sizing walks the real book: the engine descends through levels while the
+route stays profitable and takes the maximum within the target volume. If there
+is no profitable volume at all, it is a skip logged as
+`PAPER SKIP … no profitable fill within book`; a clip below `min_trade_quote`
+is rejected with a separate reason `fillable X quote < min Y`.
 
-### Stop loss (остановка торговли по просадке)
+### Stop loss (halt trading on drawdown)
 
-| Поле | API-ключ | Смысл |
+| Field | API key | Meaning |
 |---|---|---|
-| **Stop loss (USDT)** | `stop_pnl_loss` | Остановить торговлю при просадке net PnL до значения (задаётся положительным числом, сравнивается как `−loss`). Пустая строка или `0` — лимит снят. |
+| **Stop loss (USDT)** | `stop_pnl_loss` | Stop trading when net PnL draws down to the value (supplied as a positive number, compared as `−loss`). An empty string or `0` removes the limit. |
 
-Гейт срабатывает **до** исполнения сделки и берёт именно **net** PnL (с
-комиссиями вывода) — иначе положительный gross при съеденных комиссиях не
-остановил бы торговлю. Остановка также блокирует `rebalance_all()`, чтобы
-движок не продолжал платить комиссии за вывод после срабатывания. Причина
-остановки отдаётся в `/api/state` как `halt_reason`.
+The gate fires **before** trade execution and uses **net** PnL (including
+withdrawal fees) — otherwise a positive gross with fees eaten would not stop
+trading. The halt also blocks `rebalance_all()` so the engine does not keep
+paying withdrawal fees after triggering. The halt reason is returned in
+`/api/state` as `halt_reason`.
 
-### Rebalance (выравнивание инвентаря)
+### Rebalance (inventory levelling)
 
-| Поле | API-ключ | Смысл |
+| Field | API key | Meaning |
 |---|---|---|
-| **Buffer (trades)** | `buffer_trades` | Рабочий запас биржи в «сделках». Биржа считается истощённой, когда её баланс падает ниже `buffer_trades × размер сделки`. Должен быть **строго меньше** `target_trades` (иначе банда рефилла нулевой ширины и ребаланс срабатывает каждую сделку). |
-| **Refill to (trades)** | `target_trades` | До какого объёма доливать истощённую биржу. Шире буфер → один вывод обслуживает больше сделок (ниже доля фиксированной комиссии), но нужно больше запаса. |
-| **Rebalance min fraction** | `rebalance_min_fraction` | Порог флага «пора ребалансить» как доля стартового капитала (0.1 = 10%). |
-| **Cost fallback (bps)** | `rebalance_cost_bps` | Запасная оценка стоимости ребаланса в bps. Основная стоимость считается автоматически по реальным комиссиям и **фактическому символу** маршрута; это значение — фоллбек, когда комиссии не заданы. |
-| **Max fee / margin (×)** | `max_fee_to_margin` | Запас прочности для потолка комиссии (см. «Потолок комиссии маршрута»). Больше — мягче, меньше — агрессивнее отсекает; значение должно быть > 0. |
-| **Seed capital / venue** | `capital` | Стартовый капитал на биржу в USDT. |
-| **Base seed quote** | `base_seed_quote` | Сколько USDT засеивать в базовый актив на каждой бирже. |
-| **Auto-rebalance** | `auto_rebalance` | Выполнять ленивый ребаланс автоматически после каждой сделки. Выключение полезно, чтобы наблюдать за перекосом инвентаря вручную. |
+| **Buffer (trades)** | `buffer_trades` | Working reserve of an exchange in "trades". An exchange is considered drained when its balance falls below `buffer_trades × trade size`. Must be **strictly less** than `target_trades` (otherwise the refill band has zero width and rebalancing fires on every trade). |
+| **Refill to (trades)** | `target_trades` | Up to what volume a drained exchange is refilled. A wider buffer → one withdrawal serves more trades (lower share of the fixed fee), but more reserve is needed. |
+| **Rebalance min fraction** | `rebalance_min_fraction` | Threshold for the "time to rebalance" flag as a fraction of starting capital (0.1 = 10%). |
+| **Cost fallback (bps)** | `rebalance_cost_bps` | Fallback estimate of rebalance cost in bps. The main cost is computed automatically from real fees and the **actual symbol** of the route; this value is the fallback when fees are not configured. |
+| **Max fee / margin (×)** | `max_fee_to_margin` | Safety margin for the fee ceiling (see "Route fee ceiling"). Higher — softer, lower — cuts more aggressively; the value must be > 0. |
+| **Seed capital / venue** | `capital` | Starting capital per exchange in USDT. |
+| **Base seed quote** | `base_seed_quote` | How much USDT to seed into the base asset on each exchange. |
+| **Auto-rebalance** | `auto_rebalance` | Perform lazy rebalancing automatically after each trade. Turning it off is useful for observing inventory skew manually. |
 
-### Потолок комиссии маршрута (fee ceiling)
+### Route fee ceiling
 
-Отдельный переключатель **Block unprofitable routes (fee ceiling)** (API
-`fee_ceiling_enabled`, по умолчанию включён). Без него маршрут гейтится
-только по `net_bps >= threshold + amortised_rebalance_bps`; но амортизация
-широкой бандой может выглядеть «парой bps» даже тогда, когда **абсолютная**
-комиссия вывода превышает всю маржу банды — такой маршрут убыточен по
-конструкции. Потолок это ловит:
+A separate toggle, **Block unprofitable routes (fee ceiling)** (API
+`fee_ceiling_enabled`, on by default). Without it a route is gated only on
+`net_bps >= threshold + amortised_rebalance_bps`; but amortization over a wide
+band can look like "a couple of bps" even when the **absolute** withdrawal fee
+exceeds the entire margin of the band — such a route is unprofitable by
+construction. The ceiling catches it:
 
 ```
 refill_fee <= max_fee_to_margin × (target − buffer) × avg_pnl_per_trade
 ```
 
-При нарушении маршрут отклоняется с записью `PAPER SKIP … refill fee …
-exceeds …x the band's margin`. Требует истории сделок (без неё оптимистичен
-и ничего не блокирует), чтобы пустой движок не отказал всем маршрутам.
+On violation the route is rejected with `PAPER SKIP … refill fee …
+exceeds …x the band's margin`. It requires trade history (without it the check
+is optimistic and blocks nothing), so that an empty engine does not reject all
+routes.
 
-Ребаланс **ленивый**: доливается только реально истощённая биржа, а не
-выравниваются все до среднего после каждой сделки. Иначе каждый перевод
-платит фиксированную комиссию, и одна сделка может не покрыть её.
+Rebalancing is **lazy**: only a genuinely drained exchange is refilled rather
+than levelling everything to the mean after every trade. Otherwise every
+transfer pays a fixed fee, and a single trade may not cover it.
 
-### Market data (рыночные данные)
+### Market data
 
-| Поле | API-ключ | Смысл |
+| Field | API key | Meaning |
 |---|---|---|
-| **Book depth (scan)** | `orderbook_depth` | Глубина стакана для оценки слиппеджа в сканере. |
-| **Poll interval (s)** | `poll_interval` | Интервал опроса бирж без WebSocket. Меньше → свежее данные, выше нагрузка на API. |
-| **Stale after (s)** | `stale_after` | Через сколько секунд тик считается устаревшим и исключается из расчёта спредов. |
+| **Book depth (scan)** | `orderbook_depth` | Book depth used to estimate slippage in the scanner. |
+| **Poll interval (s)** | `poll_interval` | Polling interval for exchanges without a WebSocket. Lower → fresher data, higher API load. |
+| **Stale after (s)** | `stale_after` | After how many seconds a tick is considered stale and excluded from spread computation. |
 
-### Exchange fees (комиссии бирж)
+### Exchange fees
 
-| Поле | API-ключи | Смысл |
+| Field | API keys | Meaning |
 |---|---|---|
-| **maker / taker** | `maker_fees`, `taker_fees` | Доля комиссии по каждой бирже (дробью: `0.002` = 0.2%). Влияют на `net_bps` и PnL. Значения по умолчанию — реальные (проверены 2026-11): Kraken 0.16/0.26, Gate 0.20/0.20, SafeTrade 0.10/0.10, LBank 0.20/0.20, BigONE 0.10/0.10. |
+| **maker / taker** | `maker_fees`, `taker_fees` | Fee rate per exchange (as a fraction: `0.002` = 0.2%). They affect `net_bps` and PnL. Defaults are real (verified 2026-11): Kraken 0.16/0.26, Gate 0.20/0.20, SafeTrade 0.10/0.10, LBank 0.20/0.20, BigONE 0.10/0.10. |
 
-### Комиссии за вывод (в UI не редактируются)
+### Withdrawal fees (not editable in the UI)
 
-Полная карта — `paper_networks` (см. раздел «Сеть перевода»). Плоский
-фоллбек `withdrawal_fees` (биржа → актив → комиссия) применяется только к
-активам без сетевой карты:
+The full map is `paper_networks` (see "Transfer network"). The flat fallback
+`withdrawal_fees` (exchange → asset → fee) applies only to assets without a
+network map:
 
-| Биржа | PEARL | USDT |
+| Exchange | PEARL | USDT |
 |---|---|---|
 | Kraken | 3.0 | 1.0 |
 | Gate.io | 0.0272 | 0.5 |
@@ -273,32 +278,32 @@ exceeds …x the band's margin`. Требует истории сделок (б�
 | LBank | 1.0 | 0.2 |
 | BigONE | 0.02 | 1.0 |
 
-Источник теряет `amount + fee`, получатель получает `amount`.
+The source loses `amount + fee`, the receiver gets `amount`.
 
-## PnL: три числа и в чём разница
+## PnL: three numbers and how they differ
 
-| Метрика | API-ключ | Что учитывает |
+| Metric | API key | What it accounts for |
 |---|---|---|
-| **gross** | `pnl_gross` | Сумма PnL по сделкам: спред минус taker-комиссии и слиппедж. |
-| **fees** | `rebalance_cost_quote` | Все уплаченные комиссии за вывод, пересчитанные в USDT. |
-| **net** | `pnl_net` | `gross − fees` — **реальный результат**. Именно его дашборд показывает крупным числом. |
+| **gross** | `pnl_gross` | Sum of trade PnL: spread minus taker fees and slippage. |
+| **fees** | `rebalance_cost_quote` | All withdrawal fees paid, converted to USDT. |
+| **net** | `pnl_net` | `gross − fees` — the **real result**. This is what the dashboard shows as the large number. |
 
-Причина разделения: комиссия за вывод фиксированная и за сессию может
-превысить весь спред (наблюдалось: gross +859 при net +89 на бирже с
-дорогим выводом). Показывать gross как «прибыль» — значит рапортовать о
-заработке при фактическом убытке.
+Why the split: a withdrawal fee is fixed and over a session can exceed the whole
+spread (observed: gross +859 with net +89 on an exchange with expensive
+withdrawal). Reporting gross as "profit" means claiming earnings while actually
+at a loss.
 
-Угол таблицы «Withdrawal fees paid» (пересечение строки и столбца Total)
-показывает сумму всех комиссий в пересчёте на USDT — не сумму разных монет.
-Он совпадает с `rebalance_cost_quote` до копейки, потому что оба значения
-считает бэкенд из одного источника.
+The corner cell of the "Withdrawal fees paid" table (intersection of the row and
+the Total column) shows the sum of all fees converted to USDT — not a sum of
+different coins. It matches `rebalance_cost_quote` to the cent because the
+backend computes both from a single source.
 
-Кнопка **Reset** обнуляет сделки, балансы (с пересевом), лог переводов,
-`withdrawal_fees_paid` и все три метрики PnL.
+The **Reset** button zeroes trades, balances (with re-seeding), the transfer log,
+`withdrawal_fees_paid`, and all three PnL metrics.
 
-## Запуск
+## Running
 
-**Бэкенд** (API на `http://127.0.0.1:8000`):
+**Backend** (API on `http://127.0.0.1:8000`):
 
 ```bash
 python -m venv venv && . venv/bin/activate
@@ -306,37 +311,37 @@ pip install -r backend/requirements.txt
 uvicorn backend.app.main:app --reload
 ```
 
-Основные переменные окружения для paper-режима (это стартовые значения;
-персистентные настройки из пресета/UI перекрывают их при загрузке, так что
-активный пресет `seed-1000` после рестарта применяется поверх env):
+Main environment variables for paper mode (these are starting values;
+persistent settings from a preset/UI override them on load, so the active
+`seed-1000` preset is applied on top of env after a restart):
 
 ```bash
-ARBITRAGE_PAPER_STARTING_QUOTE=3000   # стартовый USDT на биржу
-ARBITRAGE_PAPER_BASE_SEED_QUOTE=3000  # стартовый USDT в базовый актив
-ARBITRAGE_PAPER_NOTIONAL_PCT=0.15     # размер сделки как доля капитала
-ARBITRAGE_PAPER_REBALANCE_TARGET=5    # до скольких «сделок» доливать
+ARBITRAGE_PAPER_STARTING_QUOTE=3000   # starting USDT per exchange
+ARBITRAGE_PAPER_BASE_SEED_QUOTE=3000  # starting USDT into the base asset
+ARBITRAGE_PAPER_NOTIONAL_PCT=0.15     # trade size as a fraction of capital
+ARBITRAGE_PAPER_REBALANCE_TARGET=5    # refill up to how many "trades"
 ```
 
-### Пресет `seed-1000` (сохранён и активен)
+### Preset `seed-1000` (saved and active)
 
-Подобран на живых данных, а не только на реплее 2,700 возможностей: при
-seed 1000 USDT на биржу реальная средняя маржа ≈ 0.30 USDT/сделку (а не
-реплейные 0.66), поэтому ноционал поднят для снижения доли фиксированной
-комиссии вывода, а потолок ужесточён, чтобы отсечь дорогие quote-возвраты.
+Tuned on live data, not only on a replay of 2,700 opportunities: with 1000 USDT
+seed per exchange the real average margin is ≈ 0.30 USDT per trade (rather than
+the replay's 0.66), so the notional was raised to lower the fixed withdrawal fee
+share, and the ceiling was tightened to cut expensive quote returns.
 
-| Параметр | Значение | Почему |
+| Parameter | Value | Why |
 |---|---|---|
-| `capital` | 1000 | фиксировано |
-| `notional_pct` | 0.45 | крупнее сделка → ниже драг вывода в bps (450 < 1000 безопасно) |
-| `buffer_trades` | 1 | широкая неглубокая банда |
-| `target_trades` | 4 | банда 3 сделки ≥ безубыток дорогого quote-возврата |
-| `max_fee_to_margin` | 1.0 | `fee ≤ 3×avg_pnl` отсекает `lbank→gate`/`lbank→safetrade` |
-| `min_trade_quote` | 50 | держать высоким — заполняемость ниже не окупает вывод |
+| `capital` | 1000 | fixed |
+| `notional_pct` | 0.45 | larger trade → lower withdrawal drag in bps (450 < 1000 is safe) |
+| `buffer_trades` | 1 | wide, shallow band |
+| `target_trades` | 4 | band of 3 trades ≥ break-even of an expensive quote return |
+| `max_fee_to_margin` | 1.0 | `fee ≤ 3×avg_pnl` cuts `lbank→gate`/`lbank→safetrade` |
+| `min_trade_quote` | 50 | keep high — fillability below this does not repay the withdrawal |
 
-Активировать в один клик в секции **Presets** или через
+Activate it in one click in the **Presets** section or via
 `POST /api/settings/presets/activate {"name": "seed-1000"}`.
 
-**Фронтенд** (дашборд на `http://localhost:5173`, проксирует `/api` на бэкенд):
+**Frontend** (dashboard on `http://localhost:5173`, proxies `/api` to the backend):
 
 ```bash
 cd frontend
@@ -344,23 +349,23 @@ npm install
 npm run dev
 ```
 
-### Доступ из локальной сети
+### Access from the local network
 
-По умолчанию Vite слушает `0.0.0.0`, поэтому дашборд доступен с других
-устройств в той же сети: `http://<lan-ip>:5173` (адрес печатает `./start.sh`
-и сам Vite строкой `Network:`).
+By default Vite listens on `0.0.0.0`, so the dashboard is reachable from other
+devices on the same network: `http://<lan-ip>:5173` (the address is printed by
+`./start.sh` and by Vite itself in the `Network:` line).
 
-Бэкенд при этом остаётся на loopback (`127.0.0.1:8000`) — LAN-клиенты ходят
-в API через Vite-прокси `/api`, так что открывать порт 8000 наружу не нужно.
+The backend stays on loopback (`127.0.0.1:8000`) — LAN clients reach the API
+through the Vite `/api` proxy, so there is no need to expose port 8000.
 
-- Только локально: `ARBITRAGE_FRONTEND_HOST=127.0.0.1 ./start.sh`
-- Другой порт: `ARBITRAGE_FRONTEND_PORT=8080 ./start.sh`
+- Local only: `ARBITRAGE_FRONTEND_HOST=127.0.0.1 ./start.sh`
+- Different port: `ARBITRAGE_FRONTEND_PORT=8080 ./start.sh`
 
-`allowedHosts: true` в `vite.config.ts` обязателен: без него Vite ≥ 6
-отвечает 403 на запросы с Host-заголовком, не равным `localhost` (защита от
-DNS-rebinding), и доступ по IP ломается.
+`allowedHosts: true` in `vite.config.ts` is mandatory: without it Vite ≥ 6
+answers 403 to requests whose Host header is not `localhost` (DNS-rebinding
+protection) and access by IP breaks.
 
-## Тесты
+## Tests
 
 ```bash
 venv/bin/python -m backend.tests.test_bybit_networks
@@ -371,73 +376,72 @@ venv/bin/python -m backend.tests.test_rebalance_loop
 venv/bin/python -m backend.tests.test_fee_ceiling
 ```
 
-## Защита от мусорных котировок
+## Protection against garbage quotes
 
-Сид базового актива считается как `base_seed_quote / ref_price`, поэтому одна
-битая котировка способна уничтожить портфель. Реальный случай: биржа отдала
-`2.79e-6` для `DOGE/USDT` (число масштаба DOGE/BTC) вместо `0.0558`, а сидер
-брал **первую ненулевую** цену — в итоге засеялось **1,074,209,877 DOGE**
-вместо ~54,000, то есть в 20,000 раз больше. Ошибка молча утекала в матрицу
-балансов, в цикл ребаланса и в PnL; снаружи это выглядело как одно абсурдное
-число в таблице Balances.
+The base asset seed is computed as `base_seed_quote / ref_price`, so a single
+bad quote can destroy the portfolio. A real case: an exchange returned
+`2.79e-6` for `DOGE/USDT` (a number of DOGE/BTC magnitude) instead of `0.0558`,
+and the seeder took the **first non-zero** price — the result was
+**1,074,209,877 DOGE** seeded instead of ~54,000, i.e. 20,000 times too much.
+The error leaked silently into the balance matrix, the rebalance loop, and PnL;
+from the outside it looked like one absurd number in the Balances table.
 
-Три независимых барьера:
+Three independent barriers:
 
-| Барьер | Где | Что делает |
+| Barrier | Where | What it does |
 |---|---|---|
-| Медиана вместо первой цены | `_listing_and_price` | Референс — медиана живых mid'ов; котировки, отличающиеся от медианы больше чем в `_MAX_PRICE_SPREAD` (3×) раз, отбрасываются. Биржа по-прежнему считается листингующей пару — не доверяют только её цене. |
-| Лимит ноционала сида | `seed_symbol_base` | Посев отклоняется, если `amount × usdt_price` превышает `_MAX_SEED_FACTOR` (10×) от `base_seed_quote`. Сид идёт в USDT-эквиваленте (см. ниже про кросс-пары). |
-| Фильтр в `seed()` | `PaperEngine.seed` | Для переданных извне цен применяется тот же медианный фильтр, чтобы производная «торговая единица» не взлетела. |
+| Median instead of the first price | `_listing_and_price` | The reference is the median of live mids; quotes differing from the median by more than `_MAX_PRICE_SPREAD` (3×) are discarded. The exchange still counts as listing the pair — only its price is distrusted. |
+| Seed notional cap | `seed_symbol_base` | Seeding is rejected if `amount × usdt_price` exceeds `_MAX_SEED_FACTOR` (10×) of `base_seed_quote`. The seed is computed in USDT terms (see cross-pairs below). |
+| Filter in `seed()` | `PaperEngine.seed` | For externally supplied prices the same median filter applies, so the derived "trading unit" does not blow up. |
 
-Обе точки входа в `register_symbol` (засев при старте и `POST /api/symbols`)
-идут через общий `_listing_and_price` — раньше каждая несла свою копию
-бага «первой цены».
+Both entry points into `register_symbol` (seeding on start and
+`POST /api/symbols`) go through the shared `_listing_and_price` — previously
+each carried its own copy of the "first price" bug.
 
-### Кросс-пары (quote ≠ USDT)
+### Cross-pairs (quote ≠ USDT)
 
-`DOGE/BTC` и `ETH/BTC` — это пары, где quote-валюта не USDT, а BTC. Все
-хранимые цены (`_ref_prices`) выражены **в quote-валюте пары**:
-`DOGE/BTC ≈ 9.55e-7` — это DOGE в биткоинах, а не в долларах.
+`DOGE/BTC` and `ETH/BTC` are pairs where the quote currency is BTC, not USDT.
+All stored prices (`_ref_prices`) are expressed **in the pair's quote
+currency**: `DOGE/BTC ≈ 9.55e-7` is DOGE in bitcoins, not in dollars.
 
-Раньше сеяние делило `base_seed_quote` (1000 USDT) напрямую на эту цену и
-получало `1000 / 9.55e-7 ≈ 1.05 млрд DOGE` вместо ~17 тыс. — завышение ровно
-в курс BTC/USDT (~59,000×). Исправление:
+Previously seeding divided `base_seed_quote` (1000 USDT) directly by that price
+and got `1000 / 9.55e-7 ≈ 1.05 billion DOGE` instead of ~17 thousand — an
+overstatement exactly equal to the BTC/USDT rate (~59,000×). The fix:
 
-- **Двухфазное сидирование**: `register_symbol` (фаза 1) только регистрирует
-  цену и whitelist бирж; `seed_symbol_base` (фаза 2) сеет после того, как
-  цены всех пар известны, конвертируя через цепочку до USDT:
-  `usdt_price(DOGE) = price(DOGE/BTC) × usdt_price(BTC)`, где
+- **Two-phase seeding**: `register_symbol` (phase 1) only registers the price
+  and the exchange whitelist; `seed_symbol_base` (phase 2) seeds after the
+  prices of all pairs are known, converting through the chain to USDT:
+  `usdt_price(DOGE) = price(DOGE/BTC) × usdt_price(BTC)`, where
   `usdt_price(BTC) = price(BTC/USDT)`.
-- **Расчёт PnL/fillable/notional в USDT**: в `execute()` и `rebalance_all()`
-  и `_fee_in_quote()` все денежные величины теперь нормализуются в USDT
-  через `_usdt_price()`, так что кросс-пара даёт те же единицы, что и
-  USDT-пара.
-- **Зависимость от порядка пар устранена**: BTC/USDT может идти после
-  DOGE/BTC в watchlist — двухфазность всё равно разрешает ссылку.
+- **PnL/fillable/notional computed in USDT**: in `execute()`, `rebalance_all()`,
+  and `_fee_in_quote()` all monetary values are now normalized to USDT via
+  `_usdt_price()`, so a cross-pair yields the same units as a USDT pair.
+- **Dependence on pair order removed**: BTC/USDT may come after DOGE/BTC in the
+  watchlist — the two-phase approach resolves the reference anyway.
 
-Правильный сид для `DOGE/BTC` — `base_seed_quote / (price(DOGE/BTC) ×
-price(BTC/USDT))` ≈ 17.5 тыс. DOGE (то есть 1000 USDT в DOGE, а не 1000 BTC
-в DOGE).
+The correct seed for `DOGE/BTC` is `base_seed_quote / (price(DOGE/BTC) ×
+price(BTC/USDT))` ≈ 17.5 thousand DOGE (i.e. 1000 USDT worth of DOGE, not
+1000 BTC worth of DOGE).
 
-## Известные ограничения
+## Known limitations
 
-- **SafeTrade отдаёт Cloudflare вместо JSON** на публичный API без VPN — биржа
-  может деградировать в `stale`. Данные по её комиссиям проверялись вручную.
-- **Узкие стаканы на SafeTrade**: внутренний спред по отдельным парам
-  (наблюдалось 5.3% по DOGE против 0.02–0.14% на других биржах) порождает
-  «прибыльные» возможности, которые не исполняются — движок корректно
-  отказывается, но такие строки засоряют историю `opportunities`.
-- **Тонкая ликвидность ограничивает объём**: при спреде 37 bps в стакане
-  может набираться 3.5 USDT против минимальных 50 — сделка пропускается.
-  Это ограничение рынка, а не дефект; занижать `min_trade_quote` не стоит,
-  иначе движок начнёт «торговать» на неисполнимых объёмах. В таблице
-  **Recent opportunities** столбец **Fillable (quote)** показывает
-  исполнимую выгодную глубину в USDT для каждой возможности (пусто — до
-  замера не дошло, 0 — в стакане нет выгодного объёма).
-- **Комиссия за вывод зависит от того, где накопился актив**: движок берёт
-  минимум среди доступных сетей, но если актив лежит на бирже с дорогим
-  выводом, дешёвого маршрута просто нет.
+- **SafeTrade returns Cloudflare instead of JSON** on its public API without a
+  VPN — the exchange may degrade to `stale`. Its fee data was verified manually.
+- **Thin books on SafeTrade**: the internal spread on some pairs (5.3% observed
+  on DOGE versus 0.02–0.14% on other exchanges) produces "profitable"
+  opportunities that never execute — the engine correctly declines, but such
+  rows clutter the `opportunities` history.
+- **Thin liquidity caps volume**: at a 37 bps spread the book may only hold
+  3.5 USDT against a minimum of 50 — the trade is skipped. This is a market
+  constraint, not a defect; lowering `min_trade_quote` is not advisable, or the
+  engine will start "trading" unexecutable volumes. In the **Recent
+  opportunities** table the **Fillable (quote)** column shows the executable
+  profitable depth in USDT for each opportunity (empty — not measured yet, 0 —
+  no profitable volume in the book).
+- **The withdrawal fee depends on where the asset accumulated**: the engine
+  picks the minimum among available networks, but if the asset sits on an
+  exchange with expensive withdrawal, there simply is no cheap route.
 
-Конфигурация — через переменные окружения (см. `backend/app/config.py`);
-секреты ключей бирж читаются из env (`KRAKEN_API_KEY` и т.п.) и на этом этапе
-не нужны.
+Configuration is via environment variables (see `backend/app/config.py`);
+exchange API key secrets are read from env (`KRAKEN_API_KEY` etc.) and are not
+needed at this stage.
