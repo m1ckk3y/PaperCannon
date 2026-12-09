@@ -1,0 +1,487 @@
+import { toExchangeSymbol } from './symbols.ts'
+import type { ExchangeConnector, OrderBook, OrderBookLevel, Tick } from './types.ts'
+
+const BROWSER_UA =
+  'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+
+const MISSING_TTL_MS = 30 * 60 * 1000
+const MAX_MISSING_ENTRIES = 256
+const BLOCKED_TTL_MS = 5 * 60 * 1000
+const DEFAULT_TIMEOUT_MS = 3500
+
+class ExchangeFetchError extends Error {
+  constructor(
+    message: string,
+    public readonly status?: number,
+    public readonly isNonJson = false,
+  ) {
+    super(message)
+    this.name = 'ExchangeFetchError'
+  }
+}
+
+async function fetchJson(
+  url: string,
+  headers: Record<string, string> = {},
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<{ status: number; data: unknown }> {
+  const res = await fetch(url, {
+    headers: { Accept: 'application/json', ...headers },
+    signal: AbortSignal.timeout(timeoutMs),
+  })
+  const text = await res.text()
+  if (!res.ok) {
+    throw new ExchangeFetchError(`HTTP ${res.status} for ${url}`, res.status)
+  }
+  try {
+    return { status: res.status, data: JSON.parse(text) as unknown }
+  } catch {
+    throw new ExchangeFetchError(`Non-JSON response (HTTP ${res.status}) for ${url}`, res.status, true)
+  }
+}
+
+function parseNum(v: unknown): number {
+  const n = Number(v)
+  return Number.isFinite(n) ? n : 0
+}
+
+function parseLevels(raw: unknown, depth: number): OrderBookLevel[] {
+  if (!Array.isArray(raw)) return []
+  const out: OrderBookLevel[] = []
+  for (const row of raw.slice(0, depth)) {
+    if (Array.isArray(row) && row.length >= 2) {
+      const price = parseNum(row[0])
+      const size = parseNum(row[1])
+      if (price > 0 && size > 0) out.push({ price, size })
+    }
+  }
+  return out
+}
+
+/** Bounded TTL cache for unlisted pairs so memory never grows unboundedly. */
+class MissingCache {
+  private map = new Map<string, number>()
+
+  has(key: string): boolean {
+    const ts = this.map.get(key)
+    if (ts === undefined) return false
+    if (Date.now() - ts < MISSING_TTL_MS) return true
+    this.map.delete(key)
+    return false
+  }
+
+  mark(key: string): void {
+    const now = Date.now()
+    if (this.map.size >= MAX_MISSING_ENTRIES) {
+      for (const [k, ts] of this.map.entries()) {
+        if (now - ts >= MISSING_TTL_MS) this.map.delete(k)
+      }
+      if (this.map.size >= MAX_MISSING_ENTRIES) {
+        const oldest = this.map.keys().next().value
+        if (oldest !== undefined) this.map.delete(oldest)
+      }
+    }
+    this.map.set(key, now)
+  }
+}
+
+class KrakenConnector implements ExchangeConnector {
+  readonly name = 'kraken'
+  private missing = new MissingCache()
+
+  async getTickers(symbols: string[]): Promise<Tick[]> {
+    const valid = symbols.filter((s) => !this.missing.has(toExchangeSymbol(s, this.name)))
+    if (valid.length === 0) return []
+    const pairs = valid.map((s) => toExchangeSymbol(s, this.name))
+    try {
+      const { data } = await fetchJson(
+        `https://api.kraken.com/0/public/Ticker?pair=${encodeURIComponent(pairs.join(','))}`,
+      )
+      const obj = data as {
+        error?: string[]
+        result?: Record<string, { a?: string[]; b?: string[]; c?: string[] }>
+      }
+      if (obj.error && obj.error.length > 0) {
+        // Fallback to per-symbol when one pair in the batch is unknown
+        const settled = await Promise.allSettled(valid.map((s) => this.getTicker(s)))
+        return settled
+          .filter((r): r is PromiseFulfilledResult<Tick> => r.status === 'fulfilled')
+          .map((r) => r.value)
+      }
+      const result = obj.result ?? {}
+      const now = Date.now()
+      const ticks: Tick[] = []
+      for (const sym of valid) {
+        const pair = toExchangeSymbol(sym, this.name)
+        const entry = result[pair] ?? result[pair.replace('/', '')]
+        if (!entry) continue
+        const ask = parseNum(entry.a?.[0])
+        const bid = parseNum(entry.b?.[0])
+        const last = parseNum(entry.c?.[0]) || null
+        if (bid > 0 && ask > 0) {
+          ticks.push({ exchange: this.name, symbol: sym, bid, ask, last, tsMs: now })
+        }
+      }
+      return ticks
+    } catch {
+      const settled = await Promise.allSettled(valid.map((s) => this.getTicker(s)))
+      return settled
+        .filter((r): r is PromiseFulfilledResult<Tick> => r.status === 'fulfilled')
+        .map((r) => r.value)
+    }
+  }
+
+  async getTicker(symbol: string): Promise<Tick> {
+    const pair = toExchangeSymbol(symbol, this.name)
+    if (this.missing.has(pair)) {
+      throw new Error(`pair ${pair} not listed on kraken`)
+    }
+    const { data } = await fetchJson(
+      `https://api.kraken.com/0/public/Ticker?pair=${encodeURIComponent(pair)}`,
+    )
+    const obj = data as {
+      error?: string[]
+      result?: Record<string, { a?: string[]; b?: string[]; c?: string[] }>
+    }
+    if (obj.error && obj.error.length > 0) {
+      if (obj.error.some((e) => e.toLowerCase().includes('unknown asset pair'))) {
+        this.missing.mark(pair)
+      }
+      throw new Error(`Kraken error: ${obj.error.join(', ')}`)
+    }
+    const result = obj.result ?? {}
+    const entry = result[pair] ?? result[pair.replace('/', '')]
+    if (!entry) throw new Error(`no ticker data for ${pair}`)
+    const ask = parseNum(entry.a?.[0])
+    const bid = parseNum(entry.b?.[0])
+    const last = parseNum(entry.c?.[0]) || null
+    if (bid <= 0 || ask <= 0) throw new Error(`invalid quote for ${pair}`)
+    return { exchange: this.name, symbol, bid, ask, last, tsMs: Date.now() }
+  }
+
+  async getOrderbook(symbol: string, depth = 5): Promise<OrderBook> {
+    const pair = toExchangeSymbol(symbol, this.name)
+    if (this.missing.has(pair)) {
+      throw new Error(`pair ${pair} not listed on kraken`)
+    }
+    const { data } = await fetchJson(
+      `https://api.kraken.com/0/public/Depth?pair=${encodeURIComponent(pair)}&count=${depth}`,
+    )
+    const obj = data as { result?: Record<string, { bids?: unknown[]; asks?: unknown[] }> }
+    const result = obj.result ?? {}
+    const entry = result[pair] ?? result[pair.replace('/', '')]
+    if (!entry) throw new Error(`no orderbook for ${pair}`)
+    return {
+      exchange: this.name,
+      symbol,
+      bids: parseLevels(entry.bids, depth),
+      asks: parseLevels(entry.asks, depth),
+    }
+  }
+}
+
+class GateConnector implements ExchangeConnector {
+  readonly name = 'gate'
+  private missing = new MissingCache()
+
+  async getTicker(symbol: string): Promise<Tick> {
+    const pair = toExchangeSymbol(symbol, this.name)
+    if (this.missing.has(pair)) {
+      throw new Error(`pair ${pair} not listed on gate`)
+    }
+    try {
+      const { data } = await fetchJson(
+        `https://api.gateio.ws/api/v4/spot/tickers?currency_pair=${encodeURIComponent(pair)}`,
+      )
+      if (!Array.isArray(data) || data.length === 0) {
+        this.missing.mark(pair)
+        throw new Error(`no ticker data for ${pair}`)
+      }
+      const entry = data[0] as { highest_bid?: string; lowest_ask?: string; last?: string }
+      const bid = parseNum(entry.highest_bid)
+      const ask = parseNum(entry.lowest_ask)
+      const last = entry.last ? parseNum(entry.last) : null
+      if (bid <= 0 || ask <= 0) throw new Error(`no bid/ask for ${pair}`)
+      return { exchange: this.name, symbol, bid, ask, last, tsMs: Date.now() }
+    } catch (err) {
+      if (err instanceof ExchangeFetchError && (err.status === 400 || err.status === 404)) {
+        this.missing.mark(pair)
+      }
+      throw err
+    }
+  }
+
+  async getOrderbook(symbol: string, depth = 5): Promise<OrderBook> {
+    const pair = toExchangeSymbol(symbol, this.name)
+    if (this.missing.has(pair)) {
+      throw new Error(`pair ${pair} not listed on gate`)
+    }
+    const { data } = await fetchJson(
+      `https://api.gateio.ws/api/v4/spot/order_book?currency_pair=${encodeURIComponent(pair)}&limit=${depth}&with_id=false`,
+    )
+    const obj = data as { bids?: unknown[]; asks?: unknown[] }
+    return {
+      exchange: this.name,
+      symbol,
+      bids: parseLevels(obj.bids, depth),
+      asks: parseLevels(obj.asks, depth),
+    }
+  }
+}
+
+class LBankConnector implements ExchangeConnector {
+  readonly name = 'lbank'
+  private missing = new MissingCache()
+
+  async getTicker(symbol: string): Promise<Tick> {
+    const book = await this.getOrderbook(symbol, 1)
+    if (book.bids.length === 0 || book.asks.length === 0) {
+      throw new Error(`empty LBank book for ${symbol}`)
+    }
+    const bid = book.bids[0].price
+    const ask = book.asks[0].price
+    return {
+      exchange: this.name,
+      symbol,
+      bid,
+      ask,
+      last: (bid + ask) / 2,
+      tsMs: Date.now(),
+    }
+  }
+
+  async getOrderbook(symbol: string, depth = 5): Promise<OrderBook> {
+    const pair = toExchangeSymbol(symbol, this.name)
+    if (this.missing.has(pair)) {
+      throw new Error(`pair ${pair} not listed on lbank`)
+    }
+    try {
+      const { data } = await fetchJson(
+        `https://api.lbkex.com/v2/depth.do?symbol=${encodeURIComponent(pair)}&size=${depth}`,
+        { 'User-Agent': BROWSER_UA },
+      )
+      const body = data as {
+        result?: string | boolean
+        data?: { bids?: unknown[]; asks?: unknown[] }
+        msg?: string
+      }
+      if (String(body.result ?? 'true').toLowerCase() !== 'true') {
+        this.missing.mark(pair)
+        throw new Error(`LBank error: ${body.msg ?? 'unknown'}`)
+      }
+      return {
+        exchange: this.name,
+        symbol,
+        bids: parseLevels(body.data?.bids, depth),
+        asks: parseLevels(body.data?.asks, depth),
+      }
+    } catch (err) {
+      if (err instanceof ExchangeFetchError && err.status === 404) {
+        this.missing.mark(pair)
+      }
+      throw err
+    }
+  }
+}
+
+class BigOneConnector implements ExchangeConnector {
+  readonly name = 'bigone'
+  private missing = new MissingCache()
+
+  async getTicker(symbol: string): Promise<Tick> {
+    const pair = toExchangeSymbol(symbol, this.name)
+    if (this.missing.has(pair)) {
+      throw new Error(`pair ${pair} not listed on bigone`)
+    }
+    try {
+      const { data } = await fetchJson(
+        `https://big.one/api/v3/asset_pairs/${encodeURIComponent(pair)}/ticker`,
+      )
+      const body = data as {
+        code?: number
+        data?: { bid?: { price?: string }; ask?: { price?: string }; close?: string }
+      }
+      if ((body.code ?? 0) !== 0) {
+        this.missing.mark(pair)
+        throw new Error(`BigONE error code ${body.code}`)
+      }
+      const bid = parseNum(body.data?.bid?.price)
+      const ask = parseNum(body.data?.ask?.price)
+      const last = body.data?.close ? parseNum(body.data.close) : null
+      if (bid <= 0 || ask <= 0) throw new Error(`no bid/ask for ${pair}`)
+      return { exchange: this.name, symbol, bid, ask, last, tsMs: Date.now() }
+    } catch (err) {
+      if (err instanceof ExchangeFetchError && err.status === 404) {
+        this.missing.mark(pair)
+      }
+      throw err
+    }
+  }
+
+  async getOrderbook(symbol: string, depth = 5): Promise<OrderBook> {
+    const pair = toExchangeSymbol(symbol, this.name)
+    if (this.missing.has(pair)) {
+      throw new Error(`pair ${pair} not listed on bigone`)
+    }
+    const { data } = await fetchJson(
+      `https://big.one/api/v3/asset_pairs/${encodeURIComponent(pair)}/depth?limit=${depth}`,
+    )
+    const body = data as {
+      code?: number
+      data?: {
+        bids?: Array<{ price: string; quantity: string }>
+        asks?: Array<{ price: string; quantity: string }>
+      }
+    }
+    if ((body.code ?? 0) !== 0) {
+      throw new Error(`BigONE depth error code ${body.code}`)
+    }
+    const mapLevels = (arr?: Array<{ price: string; quantity: string }>): OrderBookLevel[] =>
+      (arr ?? [])
+        .slice(0, depth)
+        .map((e) => ({ price: parseNum(e.price), size: parseNum(e.quantity) }))
+        .filter((l) => l.price > 0 && l.size > 0)
+    return {
+      exchange: this.name,
+      symbol,
+      bids: mapLevels(body.data?.bids),
+      asks: mapLevels(body.data?.asks),
+    }
+  }
+}
+
+class SafeTradeConnector implements ExchangeConnector {
+  readonly name = 'safetrade'
+  private blockedUntil = 0
+  private missing = new MissingCache()
+
+  async getTicker(symbol: string): Promise<Tick> {
+    if (Date.now() < this.blockedUntil) {
+      throw new Error('SafeTrade temporarily gated')
+    }
+    const market = toExchangeSymbol(symbol, this.name)
+    if (this.missing.has(market)) {
+      throw new Error(`market ${market} not listed on safetrade`)
+    }
+    try {
+      const { data } = await fetchJson(
+        `https://safe.trade/api/v2/peatio/public/markets/${encodeURIComponent(market)}/tickers`,
+        { 'User-Agent': BROWSER_UA },
+      )
+      const ticker = (data as { ticker?: { sell?: string; buy?: string; last?: string } }).ticker
+      if (!ticker) throw new Error(`no ticker data for ${market}`)
+      const bid = parseNum(ticker.sell)
+      const ask = parseNum(ticker.buy)
+      const last = ticker.last ? parseNum(ticker.last) : null
+      if (bid <= 0 || ask <= 0) throw new Error(`empty quote for ${market}`)
+      return { exchange: this.name, symbol, bid, ask, last, tsMs: Date.now() }
+    } catch (err) {
+      if (err instanceof ExchangeFetchError) {
+        if (err.status === 404) this.missing.mark(market)
+        // Back off both on HTTP 403/503 and on HTTP 200 Cloudflare HTML challenge pages
+        if (err.status === 403 || err.status === 503 || err.isNonJson) {
+          this.blockedUntil = Date.now() + BLOCKED_TTL_MS
+        }
+      }
+      throw err
+    }
+  }
+
+  async getOrderbook(symbol: string, depth = 5): Promise<OrderBook> {
+    if (Date.now() < this.blockedUntil) {
+      throw new Error('SafeTrade temporarily gated')
+    }
+    const market = toExchangeSymbol(symbol, this.name)
+    const { data } = await fetchJson(
+      `https://safe.trade/api/v2/peatio/public/markets/${encodeURIComponent(market)}/depth?limit=${depth}`,
+      { 'User-Agent': BROWSER_UA },
+    )
+    const obj = data as { bids?: unknown[]; asks?: unknown[] }
+    return {
+      exchange: this.name,
+      symbol,
+      bids: parseLevels(obj.bids, depth),
+      asks: parseLevels(obj.asks, depth),
+    }
+  }
+}
+
+class BybitConnector implements ExchangeConnector {
+  readonly name = 'bybit'
+  private blockedUntil = 0
+  private missing = new MissingCache()
+
+  async getTicker(symbol: string): Promise<Tick> {
+    if (Date.now() < this.blockedUntil) {
+      throw new Error('Bybit temporarily geo-blocked')
+    }
+    const pair = toExchangeSymbol(symbol, this.name)
+    if (this.missing.has(pair)) {
+      throw new Error(`pair ${pair} not listed on bybit`)
+    }
+    try {
+      const { data } = await fetchJson(
+        `https://api.bybit.com/v5/market/tickers?category=spot&symbol=${encodeURIComponent(pair)}`,
+      )
+      const body = data as {
+        retCode?: number
+        retMsg?: string
+        result?: { list?: Array<{ bid1Price?: string; ask1Price?: string; lastPrice?: string }> }
+      }
+      if (body.retCode !== 0) {
+        if (body.retCode === 10001) this.missing.mark(pair)
+        throw new Error(`Bybit error ${body.retCode}: ${body.retMsg ?? 'unknown'}`)
+      }
+      const entry = body.result?.list?.[0]
+      if (!entry) throw new Error(`no ticker for ${pair}`)
+      const bid = parseNum(entry.bid1Price)
+      const ask = parseNum(entry.ask1Price)
+      const last = entry.lastPrice ? parseNum(entry.lastPrice) : null
+      if (bid <= 0 || ask <= 0) throw new Error(`empty book on Bybit for ${pair}`)
+      return { exchange: this.name, symbol, bid, ask, last, tsMs: Date.now() }
+    } catch (err) {
+      if (err instanceof ExchangeFetchError && (err.status === 403 || err.isNonJson)) {
+        this.blockedUntil = Date.now() + BLOCKED_TTL_MS
+      }
+      throw err
+    }
+  }
+
+  async getOrderbook(symbol: string, depth = 5): Promise<OrderBook> {
+    if (Date.now() < this.blockedUntil) {
+      throw new Error('Bybit temporarily geo-blocked')
+    }
+    const pair = toExchangeSymbol(symbol, this.name)
+    const { data } = await fetchJson(
+      `https://api.bybit.com/v5/market/orderbook?category=spot&symbol=${encodeURIComponent(pair)}&limit=${depth}`,
+    )
+    const body = data as {
+      retCode?: number
+      result?: { b?: unknown[]; a?: unknown[] }
+    }
+    if (body.retCode !== 0) throw new Error(`Bybit orderbook error ${body.retCode}`)
+    return {
+      exchange: this.name,
+      symbol,
+      bids: parseLevels(body.result?.b, depth),
+      asks: parseLevels(body.result?.a, depth),
+    }
+  }
+}
+
+export function buildConnectors(exchanges: string[]): Record<string, ExchangeConnector> {
+  const factories: Record<string, () => ExchangeConnector> = {
+    kraken: () => new KrakenConnector(),
+    gate: () => new GateConnector(),
+    safetrade: () => new SafeTradeConnector(),
+    lbank: () => new LBankConnector(),
+    bigone: () => new BigOneConnector(),
+    bybit: () => new BybitConnector(),
+  }
+  const out: Record<string, ExchangeConnector> = {}
+  for (const name of exchanges) {
+    const fn = factories[name]
+    if (fn) out[name] = fn()
+  }
+  return out
+}

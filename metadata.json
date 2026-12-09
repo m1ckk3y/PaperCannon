@@ -1,0 +1,5 @@
+{
+  "name": "PaperCannon",
+  "description": "Cross-exchange crypto arbitrage paper-trading dashboard with live order-book spread scanning, fee/slippage accounting, and inventory rebalancing.",
+  "requestFramePermissions": []
+}

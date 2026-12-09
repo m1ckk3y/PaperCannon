@@ -82,6 +82,7 @@ export interface PaperState {
   /** Venues switched off for trading. */
   disabled_exchanges: string[]
   transfers: {
+    id?: number
     asset: string
     from_exchange: string
     to_exchange: string

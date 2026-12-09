@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { ArbState, Preset, Spread, TickSnapshot } from './types.ts'
 
 type Theme = 'dark' | 'light'
@@ -6,6 +6,7 @@ type Theme = 'dark' | 'light'
 const FMT4 = new Intl.NumberFormat('en-US', { maximumFractionDigits: 4 })
 const FMT2 = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 })
 const FMT3 = new Intl.NumberFormat('en-US', { maximumFractionDigits: 3 })
+const FMT0 = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 })
 // Pairs quoted in a sub-cent asset (DOGE/BTC ~ 9.3e-7, XRP/BTC ~ 1.58e-5)
 // fall below what 4 decimal places can express — they'd render as "0.0000".
 // Switch to significant digits below 1e-4 so they stay readable.
@@ -17,16 +18,33 @@ function num(s: string): number {
 }
 
 function fmt(n: number, digits = 4): string {
-  if (n !== 0 && Math.abs(n) < 1e-4) {
+  if (!Number.isFinite(n)) return '0'
+  if (n !== 0 && Math.abs(n) < 1e-4 && digits > 0) {
     return FMT_SMALL.format(n)
   }
-  const f = digits <= 2 ? FMT2 : digits <= 3 ? FMT3 : FMT4
+  const f = digits <= 0 ? FMT0 : digits <= 2 ? FMT2 : digits <= 3 ? FMT3 : FMT4
   return f.format(n)
 }
 
 function bpsStr(s: string): string {
   const v = num(s)
   return `${v >= 0 ? '+' : ''}${fmt(v, 2)} bps`
+}
+
+function formatTime(ts: string | null | undefined): string {
+  if (!ts) return '—'
+  const d = new Date(ts)
+  return Number.isNaN(d.getTime()) ? '—' : d.toLocaleTimeString()
+}
+
+async function safeJson<T = Record<string, unknown>>(res: Response): Promise<T> {
+  const text = await res.text()
+  if (!text) return {} as T
+  try {
+    return JSON.parse(text) as T
+  } catch {
+    return {} as T
+  }
 }
 
 /** Human label for an exchange ticker. */
@@ -189,7 +207,7 @@ interface SettingsDrawerProps {
   error: string | null
 }
 
-function SettingsDrawer({
+const SettingsDrawer = memo(function SettingsDrawer({
   isOpen,
   onClose,
   state,
@@ -255,8 +273,10 @@ function SettingsDrawer({
   return (
     <>
       {isOpen && <div className="drawer-overlay" onClick={onClose} />}
-      <div className={`drawer${isOpen ? ' drawer--open' : ''}`}>
-        <div className="drawer__header">
+      <div className={`drawer${isOpen ? ' drawer--open' : ''}`} aria-hidden={!isOpen}>
+        {isOpen && (
+          <>
+            <div className="drawer__header">
           <h3 className="drawer__title">Settings</h3>
           <button
             className="drawer__close"
@@ -392,7 +412,7 @@ function SettingsDrawer({
                 Trade size %
                 {state?.paper.notional_pct && state?.paper.notional && (
                   <span className="paper-setting__hint">
-                    {' '}= {parseFloat(state.paper.notional).toFixed(0)} USDT
+                    {' '}= {fmt(num(state.paper.notional), 0)} USDT
                   </span>
                 )}
               </span>
@@ -627,32 +647,34 @@ function SettingsDrawer({
           {error && <div className="drawer__error">{error}</div>}
         </div>
 
-        <div className="drawer__footer">
-          <button
-            type="button"
-            className="btn btn--ghost"
-            onClick={onRebalance}
-            disabled={isBusy}
-            title="Refill depleted venues now (lazy rebalance)"
-          >
-            Rebalance
-          </button>
-          <span className="drawer__pending" hidden={!hasPending}>
-            {pendingCount} pending
-          </span>
-          <button
-            type="button"
-            className="btn btn--primary"
-            onClick={onApply}
-            disabled={isBusy || presetBusy || !hasPending}
-          >
-            Apply
-          </button>
-        </div>
+            <div className="drawer__footer">
+              <button
+                type="button"
+                className="btn btn--ghost"
+                onClick={onRebalance}
+                disabled={isBusy}
+                title="Refill depleted venues now (lazy rebalance)"
+              >
+                Rebalance
+              </button>
+              <span className="drawer__pending" hidden={!hasPending}>
+                {pendingCount} pending
+              </span>
+              <button
+                type="button"
+                className="btn btn--primary"
+                onClick={onApply}
+                disabled={isBusy || presetBusy || !hasPending}
+              >
+                Apply
+              </button>
+            </div>
+          </>
+        )}
       </div>
     </>
   )
-}
+})
 
 /* ------------------------------------------------------------------ */
 /* App                                                                 */
@@ -704,10 +726,12 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [presetBusy, setPresetBusy] = useState(false)
   const [selectedPreset, setSelectedPreset] = useState<string | null>(null)
+  const [presetDirty, setPresetDirty] = useState(false)
   const [creatingNew, setCreatingNew] = useState(false)
   const [presetName, setPresetName] = useState('')
   const [setAutoRebalance, setSetAutoRebalance] = useState<boolean | null>(null)
   const [setFeeCeiling, setSetFeeCeiling] = useState<boolean | null>(null)
+  const [toggleBusy, setToggleBusy] = useState(false)
 
   function toggleTheme() {
     setThemeState((prev) => {
@@ -722,31 +746,38 @@ export default function App() {
     })
   }
 
-  /* Poll the backend state every second. */
+  /* Poll the backend state sequentially (chained setTimeout prevents request pileup). */
   useEffect(() => {
     let cancelled = false
     let timer: number | undefined
+    let activeController: AbortController | null = null
 
     async function tick() {
       const seq = ++stateSeq.current
+      activeController = new AbortController()
       try {
-        const res = await fetch('/api/state')
+        const res = await fetch('/api/state', { signal: activeController.signal })
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
-        const data: ArbState = await res.json()
-        if (cancelled || seq !== stateSeq.current) return
+        const data = await safeJson<ArbState>(res)
+        if (cancelled || seq !== stateSeq.current || !data.paper) return
         setState(data)
         setConnected(true)
         setLastUpdate(new Date())
       } catch {
         if (!cancelled && seq === stateSeq.current) setConnected(false)
+      } finally {
+        activeController = null
+        if (!cancelled) {
+          timer = window.setTimeout(tick, 1000)
+        }
       }
     }
 
-    tick()
-    timer = window.setInterval(tick, 1000)
+    void tick()
     return () => {
       cancelled = true
-      if (timer) window.clearInterval(timer)
+      activeController?.abort()
+      if (timer !== undefined) window.clearTimeout(timer)
     }
   }, [])
 
@@ -756,9 +787,9 @@ export default function App() {
     try {
       const res = await fetch('/api/state')
       if (!res.ok) return
-      const data = await res.json()
+      const data = await safeJson<ArbState>(res)
       // A poll that started earlier must not overwrite this fresher result.
-      if (seq !== stateSeq.current) return
+      if (seq !== stateSeq.current || !data.paper) return
       setState(data)
       setConnected(true)
       setLastUpdate(new Date())
@@ -778,10 +809,10 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ symbol: sym }),
       })
-      const data = await res.json()
+      const data = await safeJson<{ detail?: string; symbols?: string[] }>(res)
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
       if (Array.isArray(data.symbols)) {
-        setState((prev) => (prev ? { ...prev, symbols: data.symbols } : prev))
+        setState((prev) => (prev ? { ...prev, symbols: data.symbols! } : prev))
       }
       setNewSymbol('')
     } catch (e) {
@@ -800,10 +831,10 @@ export default function App() {
         `/api/symbols?symbol=${encodeURIComponent(sym)}`,
         { method: 'DELETE' },
       )
-      const data = await res.json()
+      const data = await safeJson<{ detail?: string; symbols?: string[] }>(res)
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
       if (Array.isArray(data.symbols)) {
-        setState((prev) => (prev ? { ...prev, symbols: data.symbols } : prev))
+        setState((prev) => (prev ? { ...prev, symbols: data.symbols! } : prev))
       }
     } catch (e) {
       setSymbolError(e instanceof Error ? e.message : String(e))
@@ -812,8 +843,8 @@ export default function App() {
     }
   }
 
-  /** Collect every non-empty settings field into a PATCH payload. */
-  function buildSettingsPayload(): Record<string, unknown> {
+  /** Collect every non-empty settings field into a PATCH payload (memoized). */
+  const pendingPayload = useMemo<Record<string, unknown>>(() => {
     const payload: Record<string, unknown> = {}
     const put = (key: string, raw: string) => {
       const v = raw.trim()
@@ -850,12 +881,32 @@ export default function App() {
     if (setAutoRebalance !== null) payload.auto_rebalance = setAutoRebalance
     if (setFeeCeiling !== null) payload.fee_ceiling_enabled = setFeeCeiling
     return payload
-  }
+  }, [
+    setThreshold,
+    setRebalance,
+    setNotional,
+    notionalPctCleared,
+    setNotionalAbs,
+    setMinFill,
+    setBuffer,
+    setTarget,
+    setMaxFeeToMargin,
+    setRebalCost,
+    setCapital,
+    setStopLoss,
+    setLiqDepth,
+    setCooldown,
+    setBookDepth,
+    setPollInterval,
+    setStaleAfter,
+    setMakerFees,
+    setTakerFees,
+    setAutoRebalance,
+    setFeeCeiling,
+  ])
 
-  /** True when at least one settings field has been edited. */
-  function hasPendingSettings(): boolean {
-    return Object.keys(buildSettingsPayload()).length > 0
-  }
+  const pendingCount = Object.keys(pendingPayload).length
+  const hasPending = pendingCount > 0
 
   async function saveSettings(body: object) {
     if (paperBusy) return
@@ -876,8 +927,9 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       })
-      const data = await res.json()
+      const data = await safeJson<{ detail?: string }>(res)
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
+      await refresh()
       // Reset the WHOLE form: leaving stop-loss / auto-rebalance / fee-ceiling
       // behind meant the next PATCH re-sent stale values over the new config.
       clearForm()
@@ -898,9 +950,10 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: body ? JSON.stringify(body) : undefined,
       })
-      const data = await res.json()
+      const data = await safeJson<{ detail?: string }>(res)
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
       setTfAmount('')
+      await refresh()
     } catch (e) {
       setPaperError(e instanceof Error ? e.message : String(e))
     } finally {
@@ -994,6 +1047,7 @@ export default function App() {
     setSetTakerFees({})
     setSetAutoRebalance(null)
     setSetFeeCeiling(null)
+    setPresetDirty(false)
   }
 
   /** Suggest the next free preset name. */
@@ -1006,9 +1060,11 @@ export default function App() {
 
   /** Serialize the form for storage in a preset (all values as strings). */
   function buildPresetPayload(): Record<string, string> {
-    const base = buildSettingsPayload()
     const out: Record<string, string> = {}
-    for (const [k, v] of Object.entries(base)) {
+    for (const [k, v] of Object.entries(pendingPayload)) {
+      if (typeof v === 'number' && !Number.isFinite(v)) {
+        throw new Error(`invalid number: ${k}`)
+      }
       out[k] = typeof v === 'string' ? v : JSON.stringify(v)
     }
     return out
@@ -1022,22 +1078,20 @@ export default function App() {
       setPresetBusy(true)
       setPaperError(null)
       try {
+        const presetSettings = buildPresetPayload()
         const res = await fetch('/api/settings/presets', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name, settings: buildPresetPayload() }),
+          body: JSON.stringify({ name, settings: presetSettings }),
         })
-        const data = await res.json()
+        const data = await safeJson<{ detail?: string }>(res)
         if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
-        // Activate WITHOUT re-sending the form: the backend merges body.settings
-        // into the stored preset, so sending buildPresetPayload() here would
-        // silently overwrite the preset with whatever the form currently holds.
         const res2 = await fetch('/api/settings/presets/activate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ name }),
         })
-        const data2 = await res2.json()
+        const data2 = await safeJson<{ detail?: string }>(res2)
         if (!res2.ok) throw new Error(data2.detail || `HTTP ${res2.status}`)
         await refresh()
         setSelectedPreset(null)
@@ -1053,13 +1107,17 @@ export default function App() {
       setPresetBusy(true)
       setPaperError(null)
       try {
-        // Same as above: activate the stored preset as-is, never the form.
+        // When the user edited fields after picking a preset, save & apply those edits;
+        // otherwise activate the stored preset as-is.
+        const payload = presetDirty
+          ? { name: selectedPreset, settings: buildPresetPayload() }
+          : { name: selectedPreset }
         const res = await fetch('/api/settings/presets/activate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: selectedPreset }),
+          body: JSON.stringify(payload),
         })
-        const data = await res.json()
+        const data = await safeJson<{ detail?: string }>(res)
         if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
         await refresh()
         setSelectedPreset(null)
@@ -1070,13 +1128,14 @@ export default function App() {
         setPresetBusy(false)
       }
     } else {
-      await saveSettings(buildSettingsPayload())
+      await saveSettings(pendingPayload)
     }
   }
 
   /** Handle preset selection in the drawer. */
   function onPresetChange(v: string) {
     const presetList = state?.presets ?? []
+    setPresetDirty(false)
     if (v === PRESET_NEW) {
       setCreatingNew(true)
       setSelectedPreset(null)
@@ -1100,15 +1159,17 @@ export default function App() {
     setPresetBusy(true)
     setPaperError(null)
     try {
+      const presetSettings = buildPresetPayload()
       const res = await fetch('/api/settings/presets', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: name.trim(), settings: buildPresetPayload() }),
+        body: JSON.stringify({ name: name.trim(), settings: presetSettings }),
       })
-      const data = await res.json()
+      const data = await safeJson<{ detail?: string }>(res)
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
       await refresh()
       setSelectedPreset(name.trim())
+      setPresetDirty(false)
       setCreatingNew(false)
       setPresetName('')
     } catch (e) {
@@ -1127,7 +1188,7 @@ export default function App() {
       const res = await fetch(`/api/settings/presets/${encodeURIComponent(name)}`, {
         method: 'DELETE',
       })
-      const data = await res.json()
+      const data = await safeJson<{ detail?: string }>(res)
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
       await refresh()
       if (selectedPreset === name) {
@@ -1143,6 +1204,9 @@ export default function App() {
 
   /** Flip trading for one pair or one venue (paper execution only). */
   async function toggleTrading(kind: 'symbol' | 'exchange', key: string, enabled: boolean) {
+    if (toggleBusy) return
+    setToggleBusy(true)
+    setPaperError(null)
     try {
       const res = await fetch('/api/paper/trading-toggle', {
         method: 'POST',
@@ -1150,54 +1214,70 @@ export default function App() {
         body: JSON.stringify({ kind, key, enabled }),
       })
       if (!res.ok) {
-        const data = await res.json().catch(() => ({}))
+        const data = await safeJson<{ detail?: string }>(res)
         throw new Error(data.detail || `HTTP ${res.status}`)
       }
       await refresh()
     } catch (e) {
       setPaperError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setToggleBusy(false)
     }
   }
 
   const exchanges = state?.exchanges ?? []
-  const symbols = state?.symbols ?? ['BTC/USDT', 'ETH/USDT', 'SOL/USDT']
+  const symbols = useMemo(
+    () => state?.symbols ?? ['BTC/USDT', 'ETH/USDT', 'SOL/USDT'],
+    [state?.symbols],
+  )
   const disabledSymbols = state?.paper.disabled_symbols ?? []
   const disabledExchanges = state?.paper.disabled_exchanges ?? []
 
   /* The backend already filters opportunities down to enabled venues/pairs. */
   const visibleOpportunities = state?.opportunities ?? []
 
-  /* Best opportunity currently in view (for the hero strip).
-     Rank by net_bps: the backend deque is chronological, so [0] is the newest
-     opportunity, not the best one (a fresh 31 bps entry would hide a live
-     300 bps one). */
-  const bestOpp = (state?.opportunities ?? []).reduce<Spread | null>(
-    (best, o) => (best === null || num(o.net_bps) > num(best.net_bps) ? o : best),
-    null,
+  /* Best opportunity currently in view (for the hero strip). */
+  const bestOpp = useMemo(
+    () =>
+      (state?.opportunities ?? []).reduce<Spread | null>(
+        (best, o) => (best === null || num(o.net_bps) > num(best.net_bps) ? o : best),
+        null,
+      ),
+    [state?.opportunities],
   )
 
   /* Compact per-symbol best spread (for the top row). */
-  const bestBySymbol: Record<string, { spread: number; leg: string }> = {}
-  for (const [sym, spreads] of Object.entries(state?.spreads ?? {})) {
-    const best = spreads[0]
-    if (best) bestBySymbol[sym] = { spread: num(best.net_bps), leg: `${best.buy_exchange}→${best.sell_exchange}` }
-  }
+  const bestBySymbol = useMemo(() => {
+    const out: Record<string, { spread: number; leg: string }> = {}
+    for (const [sym, spreads] of Object.entries(state?.spreads ?? {})) {
+      const best = spreads[0]
+      if (best) out[sym] = { spread: num(best.net_bps), leg: `${best.buy_exchange}→${best.sell_exchange}` }
+    }
+    return out
+  }, [state?.spreads])
 
   /* Assets to show in the balances table: every base/quote leg of the watched pairs. */
-  const balanceAssets: string[] = []
-  for (const sym of symbols) {
-    const [base, quote] = sym.split(/[/-]/)
-    for (const a of [base, quote]) {
-      if (a && !balanceAssets.includes(a)) balanceAssets.push(a)
+  const balanceAssets = useMemo(() => {
+    const assets: string[] = []
+    for (const sym of symbols) {
+      const [base, quote] = sym.split(/[/-]/)
+      for (const a of [base, quote]) {
+        if (a && !assets.includes(a)) assets.push(a)
+      }
     }
-  }
+    return assets
+  }, [symbols])
 
   /* Default the transfer dropdowns once state arrives, so the form is usable
      without a first click: prefer an asset the chosen source actually holds. */
   const tfSourceBalance = (ex: string, asset: string) =>
     num(state?.paper.balances?.[ex]?.[asset] ?? '0')
-  const affordable = balanceAssets.filter(
-    (a) => tfFrom !== '' && tfSourceBalance(tfFrom, a) > 0,
+  const affordable = useMemo(
+    () =>
+      balanceAssets.filter(
+        (a) => tfFrom !== '' && num(state?.paper.balances?.[tfFrom]?.[a] ?? '0') > 0,
+      ),
+    [balanceAssets, tfFrom, state?.paper.balances],
   )
   const assetDefault = affordable[0] ?? balanceAssets[0] ?? ''
   // The asset actually used by the form: tfAsset may have been removed from the
@@ -1377,6 +1457,7 @@ export default function App() {
                               type="button"
                               className={`trade-toggle${on ? ' trade-toggle--on' : ''}`}
                               onClick={() => toggleTrading('exchange', e, !on)}
+                              disabled={toggleBusy}
                               aria-pressed={on}
                               aria-label={`Trading on ${exchangeLabel(e)}: ${on ? 'enabled' : 'disabled'}`}
                               title={on ? `Disable trading on ${exchangeLabel(e)}` : `Enable trading on ${exchangeLabel(e)}`}
@@ -1402,6 +1483,7 @@ export default function App() {
                             type="button"
                             className={`trade-toggle${symOn ? ' trade-toggle--on' : ''}`}
                             onClick={() => toggleTrading('symbol', sym, !symOn)}
+                            disabled={toggleBusy}
                             aria-pressed={symOn}
                             aria-label={`Trading ${sym}: ${symOn ? 'enabled' : 'disabled'}`}
                             title={symOn ? `Disable trading ${sym}` : `Enable trading ${sym}`}
@@ -1507,8 +1589,8 @@ export default function App() {
                     </tr>
                   </thead>
                   <tbody>
-                    {state.paper.trades.slice(0, 25).map((t) => (
-                      <tr key={`${t.ts}-${t.symbol}-${t.buy_exchange}-${t.sell_exchange}`}>
+                    {state.paper.trades.slice(0, 25).map((t, idx) => (
+                      <tr key={`${t.ts}-${t.symbol}-${t.buy_exchange}-${t.sell_exchange}-${idx}`}>
                         <td className="data-table__pair mono">{t.symbol}</td>
                         <td className="data-table__num num">{fmt(num(t.amount), 4)}</td>
                         <td className="data-table__num num">
@@ -1531,7 +1613,7 @@ export default function App() {
                           {fmt(num(t.pnl), 4)}
                         </td>
                         <td className="data-table__num mono muted">
-                          {new Date(t.ts).toLocaleTimeString()}
+                          {formatTime(t.ts)}
                         </td>
                       </tr>
                     ))}
@@ -1580,8 +1662,8 @@ export default function App() {
                     </tr>
                   </thead>
                   <tbody>
-                    {visibleOpportunities.slice(0, 40).map((o) => (
-                      <tr key={`${o.ts}-${o.symbol}-${o.buy_exchange}-${o.sell_exchange}`}>
+                    {visibleOpportunities.slice(0, 40).map((o, idx) => (
+                      <tr key={`${o.ts ?? ''}-${o.symbol}-${o.buy_exchange}-${o.sell_exchange}-${idx}`}>
                         <td className="data-table__pair mono">{o.symbol}</td>
                         <td className="data-table__num num">
                           <span className="venue-price">
@@ -1608,7 +1690,7 @@ export default function App() {
                             : '—'}
                         </td>
                         <td className="data-table__num mono muted">
-                          {o.ts ? new Date(o.ts).toLocaleTimeString() : '—'}
+                          {formatTime(o.ts)}
                         </td>
                       </tr>
                     ))}
@@ -1898,8 +1980,8 @@ export default function App() {
                         </tr>
                       </thead>
                       <tbody>
-                        {state.paper.transfers.slice(0, 6).map((t) => (
-                          <tr key={`${t.asset}-${t.from_exchange}-${t.to_exchange}-${t.amount}-${t.fee}`}>
+                        {state.paper.transfers.slice(0, 6).map((t, idx) => (
+                          <tr key={t.id ?? `${idx}-${t.asset}-${t.from_exchange}-${t.to_exchange}-${t.amount}`}>
                             <td className="mono">{t.asset}</td>
                             <td><ExchangeBadge name={t.from_exchange} /></td>
                             <td><ExchangeBadge name={t.to_exchange} /></td>
@@ -1943,34 +2025,37 @@ export default function App() {
         setMakerFees={setMakerFees}
         setTakerFees={setTakerFees}
         setMaxFeeToMargin={setMaxFeeToMargin}
-        onThresholdChange={setSetThreshold}
-        onRebalanceChange={setSetRebalance}
+        onThresholdChange={(v) => { setSetThreshold(v); setPresetDirty(true) }}
+        onRebalanceChange={(v) => { setSetRebalance(v); setPresetDirty(true) }}
         onNotionalChange={(v) => {
           setSetNotional(v)
           // Empty = "clear percent sizing"; any keystroke undoes that intent.
           setNotionalPctCleared(v.trim() === '')
+          setPresetDirty(true)
         }}
-        onBufferChange={setSetBuffer}
-        onTargetChange={setSetTarget}
-        onNotionalAbsChange={setSetNotionalAbs}
-        onMinFillChange={setSetMinFill}
-        onLiqDepthChange={setSetLiqDepth}
-        onCooldownChange={setSetCooldown}
-        onRebalCostChange={setSetRebalCost}
-        onCapitalChange={setSetCapital}
-        onStopLossChange={setSetStopLoss}
-        onBookDepthChange={setSetBookDepth}
-        onPollIntervalChange={setSetPollInterval}
-        onStaleAfterChange={setSetStaleAfter}
-        onMakerFeeChange={(ex, v) =>
+        onBufferChange={(v) => { setSetBuffer(v); setPresetDirty(true) }}
+        onTargetChange={(v) => { setSetTarget(v); setPresetDirty(true) }}
+        onNotionalAbsChange={(v) => { setSetNotionalAbs(v); setPresetDirty(true) }}
+        onMinFillChange={(v) => { setSetMinFill(v); setPresetDirty(true) }}
+        onLiqDepthChange={(v) => { setSetLiqDepth(v); setPresetDirty(true) }}
+        onCooldownChange={(v) => { setSetCooldown(v); setPresetDirty(true) }}
+        onRebalCostChange={(v) => { setSetRebalCost(v); setPresetDirty(true) }}
+        onCapitalChange={(v) => { setSetCapital(v); setPresetDirty(true) }}
+        onStopLossChange={(v) => { setSetStopLoss(v); setPresetDirty(true) }}
+        onBookDepthChange={(v) => { setSetBookDepth(v); setPresetDirty(true) }}
+        onPollIntervalChange={(v) => { setSetPollInterval(v); setPresetDirty(true) }}
+        onStaleAfterChange={(v) => { setSetStaleAfter(v); setPresetDirty(true) }}
+        onMakerFeeChange={(ex, v) => {
           setSetMakerFees((p) => ({ ...p, [ex]: v }))
-        }
-        onTakerFeeChange={(ex, v) =>
+          setPresetDirty(true)
+        }}
+        onTakerFeeChange={(ex, v) => {
           setSetTakerFees((p) => ({ ...p, [ex]: v }))
-        }
-        onAutoRebalanceChange={setSetAutoRebalance}
-        onMaxFeeToMarginChange={setSetMaxFeeToMargin}
-        onFeeCeilingChange={setSetFeeCeiling}
+          setPresetDirty(true)
+        }}
+        onAutoRebalanceChange={(v) => { setSetAutoRebalance(v); setPresetDirty(true) }}
+        onMaxFeeToMarginChange={(v) => { setSetMaxFeeToMargin(v); setPresetDirty(true) }}
+        onFeeCeilingChange={(v) => { setSetFeeCeiling(v); setPresetDirty(true) }}
         presets={state?.presets ?? []}
         presetBusy={presetBusy}
         selectedPreset={selectedPreset}
@@ -1984,8 +2069,8 @@ export default function App() {
         onPresetNameChange={setPresetName}
         onRebalance={() => paperAction('rebalance')}
         onApply={applySettings}
-        hasPending={hasPendingSettings()}
-        pendingCount={Object.keys(buildSettingsPayload()).length}
+        hasPending={hasPending}
+        pendingCount={pendingCount}
         isBusy={paperBusy}
         error={paperError}
       />
