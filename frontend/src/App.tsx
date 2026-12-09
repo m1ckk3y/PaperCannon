@@ -1293,12 +1293,15 @@ export default function App() {
 
   return (
     <div className="app">
-      {/* Sticky Header with Net PnL */}
+      {/* Top Bar */}
       <header className="sticky-header" role="banner">
         <div className="sticky-header__left">
           <div className="topbar__brand">
-            <span className="topbar__dot" aria-hidden="true" />
+            <div className="brand-icon">
+              <span className="topbar__dot" aria-hidden="true" />
+            </div>
             <span className="topbar__title">PaperCannon</span>
+            <span className="topbar__sys-tag">TERMINAL v2.4</span>
           </div>
         </div>
 
@@ -1315,15 +1318,12 @@ export default function App() {
             aria-label="Open settings"
             title="Settings"
           >
-            {/* Same 16px / 1.8-stroke outline style as the theme toggle: an
-                emoji gear rendered differently on every OS and looked pasted
-                in next to the hand-drawn sun/moon icons. */}
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <circle cx="12" cy="12" r="3" stroke="currentColor" strokeWidth="1.8" />
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <circle cx="12" cy="12" r="3" stroke="currentColor" strokeWidth="2" />
               <path
                 d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"
                 stroke="currentColor"
-                strokeWidth="1.8"
+                strokeWidth="2"
                 strokeLinecap="round"
                 strokeLinejoin="round"
               />
@@ -1338,22 +1338,22 @@ export default function App() {
           >
             {theme === 'dark' ? (
               /* sun */
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                <circle cx="12" cy="12" r="4" stroke="currentColor" strokeWidth="1.8" />
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <circle cx="12" cy="12" r="4" stroke="currentColor" strokeWidth="2" />
                 <path
                   d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6l1.4 1.4M17 17l1.4 1.4M18.4 5.6L17 7M7 17l-1.4 1.4"
                   stroke="currentColor"
-                  strokeWidth="1.8"
+                  strokeWidth="2"
                   strokeLinecap="round"
                 />
               </svg>
             ) : (
               /* moon */
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
                 <path
                   d="M21 12.8A8.5 8.5 0 0 1 11.2 3a8.5 8.5 0 1 0 9.8 9.8Z"
                   stroke="currentColor"
-                  strokeWidth="1.8"
+                  strokeWidth="2"
                   strokeLinejoin="round"
                 />
               </svg>
@@ -1367,7 +1367,7 @@ export default function App() {
         {/* Left column: Market & Execution (60%) */}
         <main className="layout__left">
           {/* Hero strip: current best opportunity + net PnL */}
-          <div className="hero-row">
+          <div className={state ? 'hero-strip' : 'hero-strip hero-strip--single'}>
           <section className={bestOpp ? 'hero' : 'hero hero--empty'}>
             {bestOpp ? (
               <>
@@ -1414,13 +1414,15 @@ export default function App() {
           </section>
 
           {/* Net PnL tile, sits to the right of Best opportunity */}
-          {state?.paper.enabled && (
+          {state && (
             <section className={`pnl-tile pnl-tile--${pnlNetAcc}`} aria-live="polite" aria-atomic="true">
               <div className="pnl-tile__label">Net PnL</div>
-              <div className="pnl-tile__value num">
-                {pnlNet >= 0 ? '+' : ''}{fmt(pnlNet, 4)}
+              <div className="pnl-tile__value-row">
+                <div className="pnl-tile__value num">
+                  {pnlNet >= 0 ? '+' : ''}{fmt(pnlNet, 4)}
+                </div>
+                <div className="pnl-tile__unit mono">USDT</div>
               </div>
-              <div className="pnl-tile__unit mono">USDT</div>
               <div className="pnl-tile__breakdown mono">
                 <span>gross {fmt(num(state.paper.pnl_gross), 2)}</span>
                 <span>rebal −{fmt(num(state.paper.rebalance_cost_quote), 2)}</span>
@@ -1565,7 +1567,7 @@ export default function App() {
           </section>
 
           {/* Executed trades */}
-          <section className="panel">
+          <section className="panel panel--grow">
             <SectionHeading
               title="Trades log"
               right={
@@ -1632,7 +1634,7 @@ export default function App() {
           </section>
 
           {/* Recent opportunities */}
-          <section className="panel">
+          <section className="panel panel--grow">
             <SectionHeading
               title="Recent opportunities"
               right={
@@ -1703,14 +1705,14 @@ export default function App() {
           </section>
         </main>
 
-        {/* Right column: Portfolio & Control (40%) */}
+        {/* Right column: Portfolio & Control */}
         <aside className="layout__right">
           {/* Paper trading status & controls */}
           <section className="panel">
             <SectionHeading
               title="Paper trading"
               right={
-                <span className="paper-status">
+                <span className={`paper-status${state?.paper.enabled ? '' : ' paper-status--off'}`}>
                   <span
                     className={`conn__dot ${state?.paper.enabled ? 'paper-on' : 'paper-off'}`}
                     aria-hidden="true"
@@ -1720,7 +1722,7 @@ export default function App() {
               }
             />
 
-            {/* Paper controls: pause/resume, reset, manual transfer */}
+            {/* Paper controls: pause/resume, reset */}
             <div className="paper-controls">
               <div className="paper-controls__btns">
                 <button
@@ -1745,8 +1747,10 @@ export default function App() {
 
               {paperError && <div className="paper-controls__error">{paperError}</div>}
             </div>
+          </section>
 
-            {/* Balances table: rows = assets from watched pairs, columns = exchanges */}
+          {/* Balances panel: rows = assets from watched pairs, columns = exchanges */}
+          <section className="panel">
             <SectionHeading
               title="Balances"
               right={<span className="panel__hint">{balanceAssets.length} assets</span>}
@@ -1803,203 +1807,195 @@ export default function App() {
                 ))}
               </div>
             )}
+          </section>
 
-            {/* Cost-aware gate summary lives in Settings, next to Threshold. */}
+          {/* Withdrawal fees paid: asset × venue matrix */}
+          {state && (
+            <section className="panel">
+              <SectionHeading
+                title="Withdrawal fees paid"
+                right={<span className="panel__hint">asset × venue</span>}
+              />
+              <div className="table-wrap">
+                <table className="data-table data-table--fees">
+                  <thead>
+                    <tr>
+                      <th>Asset</th>
+                      {exchanges.map((ex) => (
+                        <th key={ex} className="data-table__num">
+                          <ExchangeBadge name={ex} />
+                        </th>
+                      ))}
+                      <th className="data-table__num data-table__total">Total</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {balanceAssets.map((asset) => {
+                      const fq = state.paper.withdrawal_fees_quote ?? {}
+                      const rowTotal = num(
+                        state.paper.withdrawal_fees_quote_totals?.by_asset?.[asset] ?? '0',
+                      )
+                      return (
+                        <tr key={asset}>
+                          <td className="data-table__pair mono">{asset}</td>
+                          {exchanges.map((ex) => {
+                            const v = num(fq[ex]?.[asset] ?? '0')
+                            return (
+                              <td key={ex} className="data-table__num num">
+                                {v > 0 ? fmt(v, 2) : <span className="tk-cell--empty">—</span>}
+                              </td>
+                            )
+                          })}
+                          <td className="data-table__num num data-table__total">
+                            {rowTotal > 0 ? fmt(rowTotal, 2) : <span className="tk-cell--empty">—</span>}
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                  <tfoot>
+                    <tr>
+                      <td className="data-table__total">Total</td>
+                      {exchanges.map((ex) => {
+                        const colTotal = num(
+                          state.paper.withdrawal_fees_quote_totals?.by_exchange?.[ex] ?? '0',
+                        )
+                        return (
+                          <td key={ex} className="data-table__num num">
+                            {colTotal > 0 ? fmt(colTotal, 2) : <span className="tk-cell--empty">—</span>}
+                          </td>
+                        )
+                      })}
+                      <td className="data-table__num num data-table__grand data-table__total">
+                        {(() => {
+                          const usd = num(
+                            state.paper.withdrawal_fees_quote_totals?.grand ?? '0',
+                          )
+                          return usd > 0 ? fmt(usd, 2) : <span className="tk-cell--empty">—</span>
+                        })()}
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            </section>
+          )}
 
-            {/* Withdrawal fees paid: asset × venue matrix, full width, same
-                shape as Balances — every watched asset on every venue. */}
-            {state && (
-              <>
-                <SectionHeading
-                  title="Withdrawal fees paid"
-                  right={<span className="panel__hint">asset × venue</span>}
+          {/* Rebalance moves: manual transfer + history table */}
+          {state && (
+            <section className="panel panel--grow">
+              <SectionHeading title="Rebalance moves" />
+
+              <form
+                className="paper-transfer paper-transfer--panel"
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  paperAction('transfer', {
+                    asset: activeAsset,
+                    from_exchange: tfFrom,
+                    to_exchange: tfTo,
+                    amount: tfAmount.trim(),
+                  })
+                }}
+              >
+                <select
+                  className="paper-transfer__field"
+                  value={activeAsset}
+                  onChange={(e) => setTfAsset(e.target.value)}
+                  aria-label="Asset to transfer"
+                >
+                  {balanceAssets.map((a) => {
+                    const have = tfFrom ? tfSourceBalance(tfFrom, a) : 0
+                    return (
+                      <option key={a} value={a}>
+                        {a}{tfFrom ? ` · ${fmt(have, 4)}` : ''}
+                      </option>
+                    )
+                  })}
+                </select>
+                <select
+                  className="paper-transfer__field paper-transfer__field--ex"
+                  value={tfFrom}
+                  onChange={(e) => setTfFrom(e.target.value)}
+                  aria-label="From exchange"
+                >
+                  <option value="">from…</option>
+                  {exchanges.map((ex) => (
+                    <option key={ex} value={ex} disabled={ex === tfTo}>
+                      {exchangeLabel(ex)}
+                    </option>
+                  ))}
+                </select>
+                <span className="route-arrow">→</span>
+                <select
+                  className="paper-transfer__field paper-transfer__field--ex"
+                  value={tfTo}
+                  onChange={(e) => setTfTo(e.target.value)}
+                  aria-label="To exchange"
+                >
+                  <option value="">to…</option>
+                  {exchanges.map((ex) => (
+                    <option key={ex} value={ex} disabled={ex === tfFrom}>
+                      {exchangeLabel(ex)}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  className="paper-transfer__field mono"
+                  placeholder="amount"
+                  value={tfAmount}
+                  onChange={(e) => setTfAmount(e.target.value)}
+                  inputMode="decimal"
+                  aria-label="Amount"
                 />
+                <button
+                  type="submit"
+                  className="btn btn--ghost"
+                  disabled={
+                    paperBusy ||
+                    !activeAsset ||
+                    !tfFrom ||
+                    !tfTo ||
+                    !tfAmount.trim() ||
+                    tfFrom === tfTo
+                  }
+                >
+                  Transfer
+                </button>
+              </form>
+
+              {state.paper.transfers?.length > 0 ? (
                 <div className="table-wrap">
-                  <table className="data-table data-table--fees">
+                  <table className="data-table data-table--transfers">
                     <thead>
                       <tr>
                         <th>Asset</th>
-                        {exchanges.map((ex) => (
-                          <th key={ex} className="data-table__num">
-                            <ExchangeBadge name={ex} />
-                          </th>
-                        ))}
-                        <th className="data-table__num data-table__total">Total</th>
+                        <th>From</th>
+                        <th>To</th>
+                        <th className="data-table__net">Network</th>
+                        <th className="data-table__num">Amount</th>
+                        <th className="data-table__num">Fee</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {balanceAssets.map((asset) => {
-                        // Everything is priced in USDT: summing raw coin units
-                        // across BTC/ETH/USDT is meaningless, so the matrix shows
-                        // comparable amounts only.
-                        const fq = state.paper.withdrawal_fees_quote ?? {}
-                        const rowTotal = num(
-                          state.paper.withdrawal_fees_quote_totals?.by_asset?.[asset] ?? '0',
-                        )
-                        return (
-                          <tr key={asset}>
-                            <td className="data-table__pair mono">{asset}</td>
-                            {exchanges.map((ex) => {
-                              const v = num(fq[ex]?.[asset] ?? '0')
-                              return (
-                                <td key={ex} className="data-table__num num">
-                                  {v > 0 ? fmt(v, 2) : <span className="tk-cell--empty">—</span>}
-                                </td>
-                              )
-                            })}
-                            <td className="data-table__num num data-table__total">
-                              {rowTotal > 0 ? fmt(rowTotal, 2) : <span className="tk-cell--empty">—</span>}
-                            </td>
-                          </tr>
-                        )
-                      })}
+                      {state.paper.transfers.slice(0, 6).map((t, idx) => (
+                        <tr key={t.id ?? `${idx}-${t.asset}-${t.from_exchange}-${t.to_exchange}-${t.amount}`}>
+                          <td className="mono">{t.asset}</td>
+                          <td><ExchangeBadge name={t.from_exchange} /></td>
+                          <td><ExchangeBadge name={t.to_exchange} /></td>
+                          <td className="mono data-table__net">{t.network ?? '—'}</td>
+                          <td className="data-table__num num">{fmt(num(t.amount), 2)}</td>
+                          <td className="data-table__num num muted">{fmt(num(t.fee), 4)}</td>
+                        </tr>
+                      ))}
                     </tbody>
-                    <tfoot>
-                      <tr>
-                        <td className="data-table__total">Total</td>
-                        {exchanges.map((ex) => {
-                          const colTotal = num(
-                            state.paper.withdrawal_fees_quote_totals?.by_exchange?.[ex] ?? '0',
-                          )
-                          return (
-                            <td key={ex} className="data-table__num num">
-                              {colTotal > 0 ? fmt(colTotal, 2) : <span className="tk-cell--empty">—</span>}
-                            </td>
-                          )
-                        })}
-                        <td className="data-table__num num data-table__grand data-table__total">
-                          {(() => {
-                            const usd = num(
-                              state.paper.withdrawal_fees_quote_totals?.grand ?? '0',
-                            )
-                            return usd > 0 ? fmt(usd, 2) : <span className="tk-cell--empty">—</span>
-                          })()}
-                        </td>
-                      </tr>
-                    </tfoot>
                   </table>
                 </div>
-              </>
-            )}
-
-            {/* Rebalance moves: manual transfer + history table */}
-            {state && (
-              <>
-                <SectionHeading title="Rebalance moves" />
-
-                {/* Manual transfer: dropdowns instead of free-text, so a typo
-                    cannot fail the transfer or name an unknown venue/asset. */}
-                <form
-                  className="paper-transfer paper-transfer--panel"
-                  onSubmit={(e) => {
-                    e.preventDefault()
-                    paperAction('transfer', {
-                      asset: activeAsset,
-                      from_exchange: tfFrom,
-                      to_exchange: tfTo,
-                      amount: tfAmount.trim(),
-                    })
-                  }}
-                >
-                  <select
-                    className="paper-transfer__field"
-                    value={activeAsset}
-                    onChange={(e) => setTfAsset(e.target.value)}
-                    aria-label="Asset to transfer"
-                  >
-                    {balanceAssets.map((a) => {
-                      const have = tfFrom ? tfSourceBalance(tfFrom, a) : 0
-                      return (
-                        <option key={a} value={a}>
-                          {a}{tfFrom ? ` · ${fmt(have, 4)}` : ''}
-                        </option>
-                      )
-                    })}
-                  </select>
-                  <select
-                    className="paper-transfer__field paper-transfer__field--ex"
-                    value={tfFrom}
-                    onChange={(e) => setTfFrom(e.target.value)}
-                    aria-label="From exchange"
-                  >
-                    <option value="">from…</option>
-                    {exchanges.map((ex) => (
-                      <option key={ex} value={ex} disabled={ex === tfTo}>
-                        {exchangeLabel(ex)}
-                      </option>
-                    ))}
-                  </select>
-                  <span className="route-arrow">→</span>
-                  <select
-                    className="paper-transfer__field paper-transfer__field--ex"
-                    value={tfTo}
-                    onChange={(e) => setTfTo(e.target.value)}
-                    aria-label="To exchange"
-                  >
-                    <option value="">to…</option>
-                    {exchanges.map((ex) => (
-                      <option key={ex} value={ex} disabled={ex === tfFrom}>
-                        {exchangeLabel(ex)}
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    className="paper-transfer__field mono"
-                    placeholder="amount"
-                    value={tfAmount}
-                    onChange={(e) => setTfAmount(e.target.value)}
-                    inputMode="decimal"
-                    aria-label="Amount"
-                  />
-                  <button
-                    type="submit"
-                    className="btn btn--ghost"
-                    disabled={
-                      paperBusy ||
-                      !activeAsset ||
-                      !tfFrom ||
-                      !tfTo ||
-                      !tfAmount.trim() ||
-                      tfFrom === tfTo
-                    }
-                  >
-                    Transfer
-                  </button>
-                </form>
-
-                {state.paper.transfers?.length > 0 ? (
-                  <div className="table-wrap">
-                    <table className="data-table data-table--transfers">
-                      <thead>
-                        <tr>
-                          <th>Asset</th>
-                          <th>From</th>
-                          <th>To</th>
-                          <th className="data-table__net">Network</th>
-                          <th className="data-table__num">Amount</th>
-                          <th className="data-table__num">Fee</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {state.paper.transfers.slice(0, 6).map((t, idx) => (
-                          <tr key={t.id ?? `${idx}-${t.asset}-${t.from_exchange}-${t.to_exchange}-${t.amount}`}>
-                            <td className="mono">{t.asset}</td>
-                            <td><ExchangeBadge name={t.from_exchange} /></td>
-                            <td><ExchangeBadge name={t.to_exchange} /></td>
-                            <td className="mono data-table__net">{t.network ?? '—'}</td>
-                            <td className="data-table__num num">{fmt(num(t.amount), 2)}</td>
-                            <td className="data-table__num num muted">{fmt(num(t.fee), 4)}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                ) : (
-                  <div className="panel__empty">No moves yet.</div>
-                )}
-              </>
-            )}
-          </section>
+              ) : (
+                <div className="panel__empty">No moves yet.</div>
+              )}
+            </section>
+          )}
         </aside>
       </div>
 

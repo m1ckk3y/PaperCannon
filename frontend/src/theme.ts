@@ -11,8 +11,7 @@ export function getInitialTheme(): Theme {
   } catch {
     /* localStorage unavailable (e.g. SSR) — fall through */
   }
-  const prefersLight = window.matchMedia?.('(prefers-color-scheme: light)').matches
-  return prefersLight ? 'light' : 'dark'
+  return 'dark'
 }
 
 export function setTheme(theme: Theme): void {

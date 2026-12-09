@@ -1,11 +1,12 @@
 /* ─────────────────────── Fonts ───────────────────────── */
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Syne:wght@700;800&display=swap');
 
 :root {
-  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, 'SF Mono', 'Menlo', monospace;
+  --font-display: 'Syne', sans-serif;
+  --font-sans: var(--font-mono);
 
-  /* Spacing (8px grid) */
+  /* Spacing */
   --sp-2: 2px;
   --sp-4: 4px;
   --sp-6: 6px;
@@ -19,82 +20,108 @@
   --sp-40: 40px;
   --sp-48: 48px;
 
-  /* Radii */
-  --r-sm: 4px;
-  --r-md: 6px;
-  --r-lg: 8px;
+  /* Sharp Terminal Geometry */
+  --r-sm: 0px;
+  --r-md: 0px;
+  --r-lg: 0px;
 
   /* Motion */
-  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
-  --duration-fast: 150ms;
-  --duration-normal: 200ms;
-  --duration-slow: 300ms;
+  --duration-fast: 120ms;
+  --duration-normal: 180ms;
+  --duration-slow: 260ms;
 }
 
-/* Dark theme (default) */
+/* Dark theme (default — Variation 5 Professional Terminal) */
 :root,
 :root[data-theme='dark'] {
-  --bg: #0e1116;
-  --bg-elevated: #161b23;
-  --surface: #1a212b;
-  --surface-2: #202934;
-  --border: #2a333f;
-  --border-strong: #38424f;
+  --bg: #07090e;
+  --bg-elevated: #090c13;
+  --surface: #0c0f17;
+  --surface-subtle: #111622;
+  --surface-2: #111622;
+  --table-head-bg: #090c13;
+  --row-hover: rgba(255, 255, 255, 0.02);
+  --grid-line: rgba(255, 255, 255, 0.015);
 
-  --text: #e6ebf1;
-  --text-muted: #8b98a9;
-  --text-faint: #6f7a88; /* усилен для контраста ≥ 4.5:1 */
+  --border: #1a2234;
+  --border-bright: #27354f;
+  --border-strong: #27354f;
+
+  --ink: #e2e8f0;
+  --ink-strong: #ffffff;
+  --ink-muted: #7888a0;
+  --ink-faint: #4b5c76;
+  --text: var(--ink);
+  --text-muted: var(--ink-muted);
+  --text-faint: var(--ink-faint);
 
   --accent: #3b82f6;
   --accent-soft: rgba(59, 130, 246, 0.12);
+  --accent-border: rgba(59, 130, 246, 0.32);
   --accent-contrast: #ffffff;
   --accent-hover: #2563eb;
 
-  --green: #34d399;
-  --green-soft: rgba(52, 211, 153, 0.12);
-  --red: #f87171;
-  --red-soft: rgba(248, 113, 113, 0.12);
-  --amber: #fbbf24;
-  --amber-soft: rgba(251, 191, 36, 0.12);
+  --green: #10b981;
+  --green-faint: rgba(16, 185, 129, 0.08);
+  --green-soft: rgba(16, 185, 129, 0.08);
+  --red: #f43f5e;
+  --red-faint: rgba(244, 63, 94, 0.08);
+  --red-soft: rgba(244, 63, 94, 0.08);
+  --amber: #f59e0b;
+  --amber-soft: rgba(245, 158, 11, 0.1);
+  --amber-border: rgba(245, 158, 11, 0.4);
 
-  /* Shadows */
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.5);
-  --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.4);
-  --shadow-lg: 0 16px 32px rgba(0, 0, 0, 0.3);
+  --shadow-sm: none;
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.45);
+  --shadow-lg: 0 16px 36px rgba(0, 0, 0, 0.55);
 
   color-scheme: dark;
 }
 
-/* Light theme */
+/* Light theme (High-contrast Terminal counterpart) */
 :root[data-theme='light'] {
-  --bg: #f4f6f9;
-  --bg-elevated: #ffffff;
+  --bg: #eef2f7;
+  --bg-elevated: #f5f7fb;
   --surface: #ffffff;
-  --surface-2: #eef1f5;
-  --border: #e1e6ec;
-  --border-strong: #ccd4de;
+  --surface-subtle: #f4f7fb;
+  --surface-2: #f4f7fb;
+  --table-head-bg: #f1f5fa;
+  --row-hover: rgba(15, 23, 42, 0.025);
+  --grid-line: rgba(15, 23, 42, 0.03);
 
-  --text: #171c23;
-  --text-muted: #5a6675;
-  --text-faint: #7a8595; /* усилен для контраста ≥ 4.5:1 */
+  --border: #d5dde9;
+  --border-bright: #b6c3d6;
+  --border-strong: #b6c3d6;
+
+  --ink: #0f172a;
+  --ink-strong: #020617;
+  --ink-muted: #475569;
+  --ink-faint: #64748b;
+  --text: var(--ink);
+  --text-muted: var(--ink-muted);
+  --text-faint: var(--ink-faint);
 
   --accent: #2563eb;
-  --accent-soft: rgba(37, 99, 235, 0.08);
+  --accent-soft: rgba(37, 99, 235, 0.09);
+  --accent-border: rgba(37, 99, 235, 0.28);
   --accent-contrast: #ffffff;
   --accent-hover: #1d4ed8;
 
   --green: #059669;
+  --green-faint: rgba(5, 150, 105, 0.08);
   --green-soft: rgba(5, 150, 105, 0.08);
-  --red: #dc2626;
-  --red-soft: rgba(220, 38, 38, 0.08);
+  --red: #e11d48;
+  --red-faint: rgba(225, 29, 72, 0.08);
+  --red-soft: rgba(225, 29, 72, 0.08);
   --amber: #b45309;
   --amber-soft: rgba(180, 83, 9, 0.08);
+  --amber-border: rgba(180, 83, 9, 0.32);
 
-  /* Shadows */
-  --shadow-sm: 0 1px 2px rgba(16, 24, 40, 0.08);
-  --shadow-md: 0 4px 12px rgba(16, 24, 40, 0.1);
-  --shadow-lg: 0 16px 32px rgba(16, 24, 40, 0.12);
+  --shadow-sm: none;
+  --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.12);
+  --shadow-lg: 0 16px 36px rgba(15, 23, 42, 0.16);
 
   color-scheme: light;
 }
@@ -103,24 +130,35 @@
   box-sizing: border-box;
 }
 
+::selection {
+  background: var(--accent);
+  color: #ffffff;
+}
+
 html,
 body,
 #root {
   height: 100%;
   width: 100%;
+  margin: 0;
+  padding: 0;
 }
 
 body {
-  margin: 0;
-  font-family: var(--font-sans);
-  background: var(--bg);
-  color: var(--text);
-  line-height: 1.5;
+  background-color: var(--bg);
+  background-image:
+    linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+  background-size: 40px 40px;
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.35;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
-  transition: background-color var(--duration-normal) var(--ease), 
-              color var(--duration-normal) var(--ease);
+  transition: background-color var(--duration-normal) var(--ease),
+    color var(--duration-normal) var(--ease);
   overflow: hidden;
 }
 
@@ -128,45 +166,42 @@ a {
   color: var(--accent);
 }
 
-button {
-  font-family: inherit;
+button,
+input,
+select {
+  font-family: var(--font-mono);
 }
 
 /* ─────────────────────── Focus & Interaction ───────────────────────── */
 
 :focus-visible {
   outline: 2px solid var(--accent);
-  outline-offset: 2px;
+  outline-offset: 1px;
 }
 
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
 }
 
 ::-webkit-scrollbar-track {
-  background: transparent;
+  background: var(--bg);
 }
 
 ::-webkit-scrollbar-thumb {
-  background: var(--border);
-  border-radius: var(--r-md);
-  border: 2px solid var(--surface);
+  background: var(--border-bright);
+  border-radius: 0;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: var(--border-strong);
+  background: var(--ink-faint);
 }
 
 /* Numeric alignment: tabular figures for prices/spreads */
-.num {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  letter-spacing: -0.01em;
-}
-
+.num,
 .mono {
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
 }
 
 /* Reduced motion */
