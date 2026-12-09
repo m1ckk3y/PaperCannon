@@ -3,6 +3,7 @@ import {
   DEFAULT_WITHDRAWAL_FEES,
   normalizeNetwork,
 } from './config.ts'
+import { VenueUnavailableError } from './exchanges.ts'
 import { AsyncMutex } from './mutex.ts'
 import { parseSymbol } from './symbols.ts'
 import type {
@@ -634,10 +635,12 @@ export class PaperEngine {
           buyBook = fetchedBuy
           sellBook = fetchedSell
         } catch (err) {
-          this.warnThrottled(
-            `book:${routeKey}`,
-            `Orderbook sizing fallback for ${routeKey}: ${err instanceof Error ? err.message : String(err)}`,
-          )
+          if (!(err instanceof VenueUnavailableError)) {
+            this.warnThrottled(
+              `book:${routeKey}`,
+              `Orderbook sizing fallback for ${routeKey}: ${err instanceof Error ? err.message : String(err)}`,
+            )
+          }
         }
       }
 
