@@ -1,36 +1,26 @@
-# Arbitrage — frontend
+# PaperCannon Frontend
 
-React + TypeScript + Vite dashboard for the cross-exchange arbitrage bot.
-Paper trading only — this UI observes market data and detected spreads; it
-never triggers trades.
+React 19 + TypeScript + Vite 8 dashboard for PaperCannon.
 
-## Stack
+## Running
 
-- React 19, TypeScript, Vite 8
-- Flat, modern design with a persistent **dark / light** theme toggle
-- Polls the backend `/api/state` endpoint every second
+The frontend is mounted directly by the root Express 5 server (`server.ts`) on port `3000` — there is no separate dev proxy server to launch.
 
-## Run
-
-From this directory:
+From the repository root:
 
 ```bash
 npm install
-npm run dev
+npm run dev      # Express API + Vite middleware on http://localhost:3000
+npm run build    # Type-check frontend & server, build frontend/dist
+npm run lint     # oxlint + tsc --noEmit
 ```
 
-The dev server runs on `http://localhost:5173` and proxies `/api` and
-`/health` to the backend at `http://127.0.0.1:8000` (see `vite.config.ts`).
-Start the backend first:
+## Structure
 
-```bash
-# from the repo root
-venv/bin/python -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
-```
-
-## Build
-
-```bash
-npm run build   # type-check (tsc) + production bundle into dist/
-npm run preview # serve the built bundle
-```
+- `index.html` — document metadata and mount point.
+- `vite.config.ts` — Vite 8 config (`host: 0.0.0.0`, `port: 3000`, `hmr: false`).
+- `src/App.tsx` — main dashboard (Best Opportunity & Net PnL, Tickers matrix with inline per-exchange/per-pair toggles, Paper trades, Recent opportunities, Paper trading sidebar, and Settings drawer).
+- `src/App.css` — responsive layout, dark/light surfaces, and table styling.
+- `src/index.css` — theme CSS custom properties and typography (`Inter` & `JetBrains Mono`).
+- `src/theme.ts` — initial and persisted theme helper (`localStorage` key `arb.theme`).
+- `src/types.ts` — TypeScript definitions matching `GET /api/state` and preset responses.

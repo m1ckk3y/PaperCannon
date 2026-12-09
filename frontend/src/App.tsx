@@ -1299,7 +1299,6 @@ export default function App() {
           <div className="topbar__brand">
             <span className="topbar__dot" aria-hidden="true" />
             <span className="topbar__title">PaperCannon</span>
-            <span className="topbar__tag">paper</span>
           </div>
         </div>
 
