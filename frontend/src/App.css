@@ -1,0 +1,1642 @@
+/* ================================================================== */
+/*  App layout + components (flat, theme-agnostic via CSS variables)  */
+/* ================================================================== */
+
+.app {
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* ---------- Sticky Header ---------- */
+.sticky-header {
+  position: sticky;
+  top: 0;
+  z-index: 50;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: var(--sp-24);
+  height: 72px;
+  padding: 0 var(--sp-24);
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+}
+
+.sticky-header__left {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-16);
+}
+
+.sticky-header__center {
+  display: flex;
+  justify-content: center;
+}
+
+.sticky-header__right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sp-12);
+}
+
+.sticky-header__settings-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background-color 0.15s var(--ease), color 0.15s var(--ease),
+    border-color 0.15s var(--ease);
+}
+
+.sticky-header__settings-btn:hover {
+  background: var(--surface-2);
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.sticky-pnl {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-4);
+}
+
+.sticky-pnl__label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-faint);
+}
+
+.sticky-pnl__value {
+  font-size: 28px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.sticky-pnl--green .sticky-pnl__value {
+  color: var(--green);
+}
+
+.sticky-pnl--red .sticky-pnl__value {
+  color: var(--red);
+}
+
+/* ---------- Top bar (brand) ---------- */
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 20px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+}
+
+.topbar__brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.topbar__dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.topbar__title {
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.topbar__tag {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: 999px;
+  padding: 2px 8px;
+}
+
+.topbar__right {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.topbar__time {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.conn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.conn__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.conn--ok .conn__dot {
+  background: var(--green);
+  box-shadow: 0 0 0 3px var(--green-soft);
+}
+.conn--ok {
+  color: var(--green);
+}
+
+.conn--down .conn__dot {
+  background: var(--red);
+  box-shadow: 0 0 0 3px var(--red-soft);
+}
+.conn--down {
+  color: var(--red);
+}
+
+.theme-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background-color 0.15s var(--ease), color 0.15s var(--ease),
+    border-color 0.15s var(--ease);
+}
+
+.theme-toggle:hover {
+  background: var(--surface-2);
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.theme-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* ---------- Two-column Layout ---------- */
+.layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
+  gap: 0;
+  flex: 1 1 auto;
+  min-height: 0;      /* allow children to scroll instead of stretching the page */
+  overflow: hidden;
+}
+
+.layout__left {
+  overflow-y: auto;
+  min-height: 0;
+  min-width: 0;
+  padding: var(--sp-20) var(--sp-20) var(--sp-32) var(--sp-20);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-16);
+  border-right: 1px solid var(--border);
+  background: var(--bg);
+}
+
+/* Children must keep their natural height: panels have overflow:hidden, so without
+   this they shrink to fit the column and the tables get squashed to a sliver. */
+.layout__left > *,
+.layout__right > * {
+  flex-shrink: 0;
+}
+
+.layout__right {
+  overflow-y: auto;
+  min-height: 0;
+  min-width: 0;
+  padding: var(--sp-20) var(--sp-20) var(--sp-32) var(--sp-20);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-16);
+  background: var(--bg-elevated);
+}
+
+.panel--sticky {
+  position: sticky;
+  top: 0;
+}
+
+/* ---------- Content (legacy fallback) ---------- */
+.content {
+  flex: 1;
+  width: 100%;
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 24px 20px 40px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+/* ---------- Hero + Net PnL row ---------- */
+.hero-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--sp-16);
+  align-items: stretch;
+}
+
+.pnl-tile {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: var(--sp-2);
+  min-width: 190px;
+  padding: 18px 22px;
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
+}
+
+.pnl-tile--green {
+  border-color: rgba(52, 211, 153, 0.35);
+  background: linear-gradient(135deg, var(--green-soft), var(--surface));
+}
+
+.pnl-tile--red {
+  border-color: rgba(248, 113, 113, 0.35);
+  background: linear-gradient(135deg, var(--red-soft), var(--surface));
+}
+
+.pnl-tile__label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--text-faint);
+}
+
+.pnl-tile__value {
+  font-size: 26px;
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: -0.02em;
+}
+
+.pnl-tile--green .pnl-tile__value {
+  color: var(--green);
+}
+
+.pnl-tile--red .pnl-tile__value {
+  color: var(--red);
+}
+
+.pnl-tile__unit {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.pnl-tile__breakdown {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-top: var(--sp-6);
+  padding-top: var(--sp-6);
+  border-top: 1px solid var(--border);
+  font-size: 10px;
+  color: var(--text-faint);
+}
+
+/* Trading is halted by a PnL limit: make it impossible to miss. */
+.pnl-tile__halt {
+  margin-top: var(--sp-6);
+  padding: 4px 6px;
+  border-radius: 4px;
+  background: var(--amber-dim, rgba(245, 158, 11, 0.12));
+  color: var(--amber);
+  font-size: 10px;
+  line-height: 1.3;
+}
+
+/* ---------- Hero ---------- */
+.hero {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 24px;
+  padding: 22px 24px;
+  border-radius: var(--r-lg);
+  background: linear-gradient(135deg, var(--bg-elevated), var(--surface));
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+}
+
+.hero--empty {
+  display: block;
+}
+
+.hero__label {
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--text-faint);
+  margin-bottom: 8px;
+}
+
+.hero__value {
+  font-size: 34px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.1;
+  color: var(--text);
+}
+
+.hero__value--green {
+  color: var(--green);
+}
+
+.hero__leg {
+  margin-top: 8px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.hero__side {
+  display: grid;
+  grid-template-columns: auto auto;
+  gap: 8px 20px;
+  align-items: center;
+}
+
+.hero__kv {
+  display: contents;
+}
+
+.hero__k {
+  font-size: 12px;
+  color: var(--text-faint);
+  justify-self: start;
+}
+
+.hero__kv .num {
+  font-size: 14px;
+  justify-self: end;
+}
+
+/* ---------- Stat cards ---------- */
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+}
+
+.stat-card {
+  padding: 14px 16px;
+  border-radius: var(--r-md);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.stat-card__label {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+}
+
+.stat-card__value {
+  font-size: 20px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.stat-card__sub {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-faint);
+}
+
+.stat-card--green .stat-card__value {
+  color: var(--green);
+}
+.stat-card--red .stat-card__value {
+  color: var(--red);
+}
+.stat-card--amber .stat-card__value {
+  color: var(--amber);
+}
+
+/* ---------- Panels ---------- */
+.panel {
+  min-width: 0;   /* never let a wide table stretch its column */
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+
+.section-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border);
+}
+
+.section-heading h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.section-heading__right {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.panel__hint {
+  font-size: 12px;
+  color: var(--text-faint);
+}
+
+.panel__count {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.panel__empty {
+  padding: 26px 18px;
+  font-size: 13px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+/* ---------- Tables ---------- */
+.table-wrap {
+  overflow-x: auto;
+}
+
+/* Long logs: scroll inside the panel instead of stretching the page */
+.table-wrap--scroll {
+  max-height: 420px;
+  overflow-y: auto;
+  /* The Trades/opportunities tables inline a venue badge next to each price,
+     which needs more width than a narrow column can give; without a
+     horizontal scroller the right-hand columns were simply cut off below
+     ~1400px instead of being reachable. */
+  overflow-x: auto;
+}
+
+.table-wrap--scroll thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+/* The three sidebar tables (Balances / Withdrawal fees / Rebalance moves) sit
+   in a ~592px panel; force a fixed layout so their columns distribute to the
+   panel width instead of overflowing off the right edge (nowrap + 7 columns
+   measured 620–646px vs a 592px panel). */
+.data-table--balances,
+.data-table--fees,
+.data-table--transfers {
+  table-layout: fixed;
+  width: 100%;
+  /* The sidebar is ~526-590px wide but six/seven venue columns cannot fit
+     "SafeTrade" plus a full balance in 75-88px each. Below this minimum the
+     wrapper scrolls instead of printing "SAFETRAD…" and cutting six-figure
+     balances mid-digit. Vertical-only scrolling hid that entirely. */
+  min-width: 660px;
+}
+
+/* A sidebar table wider than its panel needs horizontal scroll, and the
+   wrapper must not clip it. */
+.table-wrap:has(> .data-table--balances),
+.table-wrap:has(> .data-table--fees),
+.table-wrap:has(> .data-table--transfers) {
+  overflow-x: auto;
+}
+
+/* Six columns now share the ~592px panel. The network column gets the largest
+   share because its values are long identifiers ("binance_smart_chain"),
+   while Asset/Amount/Fee are short. */
+.data-table--transfers thead th:nth-child(1) { width: 13%; }
+.data-table--transfers thead th:nth-child(2) { width: 17%; }
+.data-table--transfers thead th:nth-child(3) { width: 17%; }
+.data-table--transfers thead th:nth-child(4) { width: 27%; }
+.data-table--transfers thead th:nth-child(5) { width: 13%; }
+.data-table--transfers thead th:nth-child(6) { width: 13%; }
+
+.data-table__net {
+  font-size: 11px;
+  text-align: left;
+}
+
+.data-table--balances th,
+.data-table--balances td,
+.data-table--fees th,
+.data-table--fees td,
+.data-table--transfers th,
+.data-table--transfers td {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Numeric columns (venue + Total) align with their numbers. The header used
+   to stay left-aligned while the body was right-aligned, so every venue label
+   sat at the opposite edge from its column of figures; and with the narrow
+   fixed layout the badge itself got the cell's `ellipsis`, printing
+   "SafeTrad…". Centre-aligned headers over right-aligned numbers read as one
+   column instead of two misaligned ones. */
+.data-table--fees thead th.data-table__num,
+.data-table--transfers thead th.data-table__num {
+  text-align: right;
+}
+
+/* Venue badges in the narrow matrices: at 10px font the widest label
+   ("SafeTrade") still overflowed an 84px column once the cell's 8px gutters
+   were subtracted, and `text-overflow: ellipsis` printed "SafeTrad…". A 9px
+   font with tighter padding keeps the full name readable in the space that
+   the fixed layout actually gives each venue column. */
+.data-table--fees .ex-badge,
+.data-table--transfers .ex-badge {
+  overflow: visible;
+  white-space: nowrap;
+  font-size: 9px;
+  padding: 1px 4px;
+  letter-spacing: 0;
+}
+
+/* One horizontal gutter for every data table. Tickers used to run at 6px and
+   the trade/opportunity tables at 18px, which read as a stray indent on the
+   Pair column once they sat side by side. */
+:root {
+  --cell-pad-x: 12px;
+}
+
+.data-table thead th {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-faint);
+  text-align: left;
+  padding: 10px var(--cell-pad-x);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+  white-space: nowrap;
+}
+
+.data-table tbody td {
+  padding: 11px var(--cell-pad-x);
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.data-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.data-table tbody tr:hover {
+  background: var(--surface-2);
+}
+
+.data-table__pair {
+  font-weight: 600;
+}
+
+.data-table__ex {
+  text-align: left;
+}
+
+.data-table__num {
+  text-align: right;
+}
+
+.muted {
+  color: var(--text-muted);
+}
+
+.pos {
+  color: var(--green);
+  font-weight: 600;
+}
+
+/* Ticker cells */
+.tk-cell__bid {
+  font-weight: 600;
+}
+
+.tk-cell__ask {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 1px;
+}
+
+/* Net bps column inside Tickers */
+.tk-bps {
+  font-weight: 650;
+  font-size: 13px;
+}
+
+.tk-leg {
+  font-size: 10px;
+  color: var(--text-faint);
+  margin-top: 1px;
+  white-space: nowrap;
+}
+
+.stat-grid--compact {
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+}
+
+.tk-cell--empty {
+  color: var(--text-faint);
+}
+
+.tk-cell--stale {
+  opacity: 0.45;
+}
+
+/* Exchange badges */
+.ex-badge {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+}
+
+.ex-badge--kraken {
+  color: #7aa2f7;
+  background: rgba(122, 162, 247, 0.1);
+  border-color: rgba(122, 162, 247, 0.25);
+}
+
+.ex-badge--gate {
+  color: #f2a93b;
+  background: rgba(242, 169, 59, 0.1);
+  border-color: rgba(242, 169, 59, 0.25);
+}
+
+.ex-badge--safetrade {
+  color: #34d399;
+  background: rgba(52, 211, 153, 0.1);
+  border-color: rgba(52, 211, 153, 0.25);
+}
+
+.ex-badge--lbank {
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.1);
+  border-color: rgba(56, 189, 248, 0.25);
+}
+
+.ex-badge--bigone {
+  color: #c084fc;
+  background: rgba(192, 132, 252, 0.1);
+  border-color: rgba(192, 132, 252, 0.25);
+}
+
+.ex-badge--bybit {
+  color: #facc15;
+  background: rgba(250, 204, 21, 0.1);
+  border-color: rgba(250, 204, 21, 0.28);
+}
+
+:root[data-theme='light'] .ex-badge--kraken {
+  color: #3354a8;
+  background: rgba(51, 84, 168, 0.08);
+  border-color: rgba(51, 84, 168, 0.22);
+}
+
+:root[data-theme='light'] .ex-badge--gate {
+  color: #9a6a1b;
+  background: rgba(154, 106, 27, 0.08);
+  border-color: rgba(154, 106, 27, 0.22);
+}
+
+:root[data-theme='light'] .ex-badge--safetrade {
+  color: #047857;
+  background: rgba(4, 120, 87, 0.08);
+  border-color: rgba(4, 120, 87, 0.22);
+}
+
+:root[data-theme='light'] .ex-badge--lbank {
+  color: #0369a1;
+  background: rgba(3, 105, 161, 0.08);
+  border-color: rgba(3, 105, 161, 0.22);
+}
+
+:root[data-theme='light'] .ex-badge--bigone {
+  color: #7e22ce;
+  background: rgba(126, 34, 206, 0.08);
+  border-color: rgba(126, 34, 206, 0.22);
+}
+
+:root[data-theme='light'] .ex-badge--bybit {
+  color: #a16207;
+  background: rgba(161, 98, 7, 0.08);
+  border-color: rgba(161, 98, 7, 0.22);
+}
+
+.route-arrow {
+  margin: 0 6px;
+  color: var(--text-faint);
+}
+
+/* Venue badge inlined into the price cells of Trades log / Recent
+   opportunities (the separate "Route" column was removed). The badge is
+   pushed to the LEFT edge of the cell while the number stays flush right, so
+   every venue label lines up in a column of its own and the prices stay
+   right-aligned — without this the badge would ride along with the number and
+   the two columns would jitter by price width. */
+.venue-price {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.venue-price > .ex-badge {
+  flex: 0 0 auto;
+}
+
+/* ---------- Ticker add / row remove ---------- */
+.pair-name {
+  margin-right: 8px;
+}
+
+.row-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-faint);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0;
+  vertical-align: middle;
+  transition: background-color 0.12s var(--ease), color 0.12s var(--ease);
+}
+
+.row-remove:hover:not(:disabled) {
+  background: var(--red-soft);
+  color: var(--red);
+}
+
+.row-remove:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.ticker-add {
+  display: flex;
+  gap: 8px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--border);
+  max-width: 520px;
+}
+
+.ticker-add__input {
+  flex: 1;
+  font-size: 14px;
+  padding: 9px 12px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  transition: border-color 0.15s var(--ease);
+}
+
+.ticker-add__input::placeholder {
+  color: var(--text-faint);
+}
+
+.ticker-add__input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.ticker-add__error {
+  padding: 0 18px 12px;
+  font-size: 12px;
+  color: var(--red);
+}
+
+.btn {
+  font-size: 13px;
+  font-weight: 600;
+  padding: 9px 16px;
+  border-radius: var(--r-md);
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: background-color 0.15s var(--ease), border-color 0.15s var(--ease),
+    opacity 0.15s var(--ease);
+}
+
+.btn--primary {
+  background: var(--accent);
+  color: var(--accent-contrast);
+}
+
+.btn--primary:hover:not(:disabled) {
+  background: var(--accent);
+  filter: brightness(1.08);
+}
+
+.btn--primary:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* ---------- Paper trading ---------- */
+.paper-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.paper-status .conn__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.paper-on {
+  background: var(--green);
+  box-shadow: 0 0 0 3px var(--green-soft);
+}
+
+.paper-off {
+  background: var(--text-faint);
+  box-shadow: 0 0 0 3px var(--surface-2);
+}
+
+.paper-pnl {
+  font-variant-numeric: tabular-nums;
+}
+
+.neg {
+  color: var(--red);
+}
+
+/* Balances: uses the shared cell gutter so it lines up with every other
+   table; the sidebar's width is handled by fixed layout + scroll, not by
+   squeezing only this table's padding. */
+.data-table--balances th,
+.data-table--balances td {
+  padding: 10px var(--cell-pad-x);
+  font-size: 12px;
+}
+
+.data-table--balances .ex-badge {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+.data-table--balances tbody td {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Tickers: 5 venues + 2 toggle columns must fit the left column without
+   horizontal scroll — the badges/buttons below are kept compact for that
+   reason. Cell padding is NOT overridden here: it inherits the shared
+   --cell-pad-x gutter so this table lines up with Trades log / Recent
+   opportunities (measured: 14px still fits every label and toggle at
+   1280-1920px). */
+
+.panel--tickers .data-table__ex .ex-badge {
+  font-size: 9px;
+  padding: 1px 4px;
+}
+
+.panel--tickers .ex-head {
+  gap: 3px;
+}
+
+.panel--tickers .trade-toggle {
+  padding: 0 4px;
+  font-size: 8px;
+}
+
+.panel--tickers .pair-cell {
+  gap: 4px;
+}
+
+/* Trading on/off switches (per pair and per venue) */
+.trade-toggle {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  line-height: 1.5;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text-faint);
+  cursor: pointer;
+  transition: background-color 0.15s var(--ease), color 0.15s var(--ease),
+    border-color 0.15s var(--ease);
+}
+
+.trade-toggle:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.trade-toggle--on {
+  border-color: rgba(52, 211, 153, 0.5);
+  background: var(--green-soft);
+  color: var(--green);
+}
+
+.ex-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: nowrap;
+}
+
+.pair-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* A pair switched off keeps its prices but reads as inactive */
+.row--off .pair-name,
+.row--off .tk-bps {
+  opacity: 0.45;
+}
+
+/* Withdrawal fees: same cell metrics as Balances so all three sidebar tables
+   read as one system — no fixed layout, no squeezed first column. */
+.data-table--fees {
+  font-size: 12px;
+  width: 100%;
+}
+
+.data-table--fees th,
+.data-table--fees td {
+  padding: 10px var(--cell-pad-x);
+}
+
+.data-table--fees tbody td {
+  font-variant-numeric: tabular-nums;
+}
+
+.data-table__total {
+  font-weight: 650;
+  color: var(--text);
+}
+
+/* Total column: a real separator (background + border) that survives
+   border-collapse, so the last venue's value never merges into it. */
+.data-table--fees > thead > tr > th:last-child,
+.data-table--fees > tbody > tr > td:last-child,
+.data-table--fees > tfoot > tr > td:last-child {
+  border-left: 1px solid var(--border-strong);
+  background: var(--surface-2);
+}
+
+.data-table--fees tfoot td {
+  border-top: 1px solid var(--border-strong);
+  color: var(--text-muted);
+  /* Must match the header/body cells, or every number in the Total row shifts
+     sideways by the difference. Uses the shared gutter variable so the footer
+     can never drift from thead/tbody again. */
+  padding: 11px var(--cell-pad-x);
+}
+
+.data-table__grand {
+  color: var(--amber);
+}
+
+.rebalance {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--border);
+}
+
+.rebalance__flag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: var(--amber-soft);
+  color: var(--amber);
+  border: 1px solid rgba(251, 191, 36, 0.25);
+}
+
+:root[data-theme='light'] .rebalance__flag {
+  border-color: rgba(180, 83, 9, 0.22);
+}
+
+/* ---------- Paper controls ---------- */
+.paper-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--border);
+}
+
+.paper-controls__btns {
+  display: flex;
+  gap: 8px;
+}
+
+.btn--ghost {
+  background: transparent;
+  border-color: var(--border-strong);
+  color: var(--text-muted);
+}
+
+.btn--ghost:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.btn--warn {
+  background: var(--amber-soft);
+  color: var(--amber);
+  border-color: rgba(251, 191, 36, 0.25);
+}
+
+.btn--warn:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+:root[data-theme='light'] .btn--warn {
+  border-color: rgba(180, 83, 9, 0.22);
+}
+
+.paper-transfer {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* The transfer form sits directly under the "Rebalance moves" heading; give it
+   the same padding + divider as every other panel row (Balances, fees). */
+.paper-transfer--panel {
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--border);
+}
+
+.paper-transfer__field {
+  width: 96px;
+  font-size: 12px;
+  padding: 7px 9px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  transition: border-color 0.15s var(--ease);
+}
+
+/* Dropdowns: native select styling + room for the "ASSET · balance" label */
+select.paper-transfer__field {
+  appearance: none;
+  cursor: pointer;
+  padding-right: 24px;
+  background-image: linear-gradient(45deg, transparent 50%, var(--text-muted) 50%),
+    linear-gradient(135deg, var(--text-muted) 50%, transparent 50%);
+  background-position: calc(100% - 13px) center, calc(100% - 8px) center;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+  width: auto;
+  min-width: 92px;
+}
+
+select.paper-transfer__field--ex {
+  min-width: 108px;
+}
+
+select.paper-transfer__field option {
+  background: var(--surface);
+  color: var(--text);
+}
+
+.paper-transfer__field::placeholder {
+  color: var(--text-faint);
+}
+
+.paper-transfer__field:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.paper-controls__error {
+  flex-basis: 100%;
+  font-size: 12px;
+  color: var(--red);
+}
+
+/* ---------- Paper settings ---------- */
+.paper-settings {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--border);
+}
+
+.paper-settings__label {
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-faint);
+  align-self: center;
+  margin-right: 4px;
+}
+
+.paper-setting {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.paper-setting__name {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.paper-setting__field {
+  width: 110px;
+  font-size: 13px;
+  padding: 7px 9px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  transition: border-color 0.15s var(--ease);
+}
+
+.paper-setting__field::placeholder {
+  color: var(--text-faint);
+}
+
+.paper-setting__field:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.paper-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+  cursor: pointer;
+  align-self: center;
+  padding-top: 14px;
+  user-select: none;
+}
+
+.paper-toggle input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+  cursor: pointer;
+  margin: 0;
+}
+
+.paper-setting__hint {
+  color: var(--text-faint);
+  font-weight: 400;
+  font-size: 11px;
+}
+
+.paper-pnl__sub {
+  color: var(--text-faint);
+  font-weight: 400;
+  font-size: 11px;
+}
+
+.paper-settings--grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 18px;
+  align-items: start;
+}
+
+.settings-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2, rgba(255, 255, 255, 0.02));
+}
+
+.settings-group--wide {
+  grid-column: 1 / -1;
+}
+
+.settings-group__title {
+  color: var(--text-faint);
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  margin-bottom: 2px;
+}
+
+.settings-group .paper-setting {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.fee-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fee-grid__row {
+  display: grid;
+  grid-template-columns: 110px 1fr 1fr;
+  gap: 8px;
+  align-items: center;
+}
+
+/* Presets in the settings drawer. */
+.preset-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.preset-select {
+  flex: 1;
+  min-width: 0;
+  appearance: none;
+  -webkit-appearance: none;
+  background-color: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  color: var(--text);
+  font-size: 13px;
+  font-family: inherit;
+  padding: 6px 32px 6px 10px;
+  cursor: pointer;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M0 0l5 6 5-6z' fill='%236f7a88'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+}
+
+.preset-select:hover:not(:disabled) {
+  border-color: var(--text-faint);
+}
+
+.preset-select:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.preset-select:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.preset-select option {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.preset-delete__confirm {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.preset-delete__confirm span {
+  font-size: 12px;
+  color: var(--red);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.preset-save {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.preset-save .paper-setting__field {
+  flex: 1;
+}
+
+.preset-save__hint {
+  font-size: 11px;
+  color: var(--text-faint);
+  margin-top: 6px;
+}
+
+.btn--sm {
+  padding: 2px 10px;
+  font-size: 12px;
+}
+
+.settings-actions {
+  grid-column: 1 / -1;
+  display: flex;
+  gap: 10px;
+  justify-content: flex-end;
+  align-items: center;
+}
+
+/* Transfers ("Rebalance moves"): same metrics as Balances/fees. */
+.data-table--transfers th,
+.data-table--transfers td {
+  padding: 10px var(--cell-pad-x);
+  font-size: 12px;
+}
+
+.data-table--transfers tbody td {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- Footer ---------- */
+.footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 10px 20px;
+  font-size: 12px;
+  color: var(--text-faint);
+  border-top: 1px solid var(--border);
+}
+
+/* ---------- Settings Drawer ---------- */
+.drawer-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.6);
+  z-index: 100;
+  backdrop-filter: blur(2px);
+  animation: fadeIn 0.2s var(--ease);
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(480px, 85vw);
+  background: var(--surface);
+  border-left: 1px solid var(--border);
+  box-shadow: -8px 0 24px rgba(0, 0, 0, 0.25);
+  z-index: 101;
+  display: flex;
+  flex-direction: column;
+  transform: translateX(100%);
+  transition: transform 0.3s var(--ease);
+}
+
+.drawer--open {
+  transform: translateX(0);
+}
+
+.drawer__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--sp-20) var(--sp-24);
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+.drawer__title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.drawer__close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 18px;
+  line-height: 1;
+  transition: background-color 0.15s var(--ease), color 0.15s var(--ease);
+}
+
+.drawer__close:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.drawer__content {
+  flex: 1;
+  overflow-y: auto;
+  padding: var(--sp-24);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-20);
+}
+
+.drawer__error {
+  padding: var(--sp-12);
+  border-radius: var(--r-md);
+  background: var(--red-soft);
+  color: var(--red);
+  font-size: 13px;
+  border: 1px solid rgba(248, 113, 113, 0.25);
+}
+
+.drawer__footer {
+  padding: var(--sp-16) var(--sp-24);
+  border-top: 1px solid var(--border);
+  display: flex;
+  gap: var(--sp-12);
+  justify-content: flex-end;
+  background: var(--bg-elevated);
+}
+
+.drawer__pending {
+  align-self: center;
+  font-size: 13px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+/* ---------- Responsive ---------- */
+@media (max-width: 1280px) {
+  .layout {
+    grid-template-columns: 55% 45%;
+  }
+}
+
+@media (max-width: 1024px) {
+  .app {
+    height: auto;
+    overflow: visible;
+  }
+
+  .layout {
+    grid-template-columns: minmax(0, 1fr);
+    flex: none;
+    overflow: visible;
+  }
+
+  .layout__left,
+  .layout__right {
+    overflow-y: visible;
+    min-width: 0;
+    border-right: none;
+  }
+
+  .layout__right {
+    border-top: 2px solid var(--border);
+  }
+
+  .sticky-header {
+    grid-template-columns: auto 1fr auto;
+    gap: var(--sp-12);
+  }
+
+  .sticky-header__center {
+    justify-content: flex-start;
+  }
+
+  .sticky-pnl {
+    flex-direction: row;
+    gap: var(--sp-8);
+  }
+
+  .sticky-pnl__value {
+    font-size: 20px;
+  }
+}
+
+@media (max-width: 720px) {
+  .hero-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .pnl-tile {
+    min-width: 0;
+  }
+
+  .hero {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .hero__side {
+    width: 100%;
+  }
+  .topbar__time {
+    display: none;
+  }
+
+  .sticky-header {
+    height: auto;
+    padding: var(--sp-12) var(--sp-16);
+  }
+
+  .sticky-pnl__label {
+    display: none;
+  }
+
+  .drawer {
+    width: 100vw;
+  }
+}
+
+/* Very narrow viewports squeeze the venue columns below what the longest
+   label ("SafeTrade") needs even at 9px, so the last resort is to let the
+   badge wrap onto its own line rather than print an ellipsis. Above this
+   breakpoint there is room and the label stays on one line. */
+@media (max-width: 1280px) {
+  .data-table--fees .ex-badge,
+  .data-table--transfers .ex-badge {
+    white-space: normal;
+    line-height: 1.15;
+    text-align: right;
+  }
+}

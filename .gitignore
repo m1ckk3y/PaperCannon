@@ -1,0 +1,36 @@
+# --- secrets / local credentials ---
+gh_key.txt
+.env
+.env.*
+!.env.example
+
+# --- internal working docs (not published) ---
+AGENTS.md
+SPEC.md
+CODE_REVIEW.md
+
+# --- python ---
+venv/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+build/
+dist/
+
+# --- node / frontend ---
+node_modules/
+frontend/dist/
+
+# --- data & runtime artifacts ---
+*.db
+*.db-journal
+logs/
+*.log
+*.pid
+
+# --- editors / OS ---
+.idea/
+.vscode/
+.DS_Store
