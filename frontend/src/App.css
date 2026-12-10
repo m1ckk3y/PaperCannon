@@ -1441,10 +1441,23 @@ select.paper-transfer__field option {
 }
 
 .workbench-panel {
-  flex: 1 0 auto;
+  flex: 1 1 0;
   display: flex;
   flex-direction: column;
   min-width: 0;
+  min-height: 220px;
+}
+
+.workbench-panel > .panel {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.workbench-panel .table-wrap--scroll {
+  flex: 1 1 0;
+  min-height: 0;
+  max-height: none;
 }
 
 .rec-dot {
@@ -1805,8 +1818,17 @@ select.paper-transfer__field option {
   }
 
   .layout__left > .panel--grow,
-  .layout__right > .panel--grow {
+  .layout__right > .panel--grow,
+  .workbench-panel,
+  .workbench-panel > .panel {
     flex: none;
+    min-height: 0;
+    overflow: visible;
+  }
+
+  .workbench-panel .table-wrap--scroll {
+    flex: none;
+    max-height: 360px;
   }
 
   .analytics-split {
