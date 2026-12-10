@@ -204,6 +204,19 @@ function serializeSpread(r: SpreadResult) {
 export interface ApiAppOptions {
   apiToken?: string
   rateLimitPerMin?: number
+  trustProxy?: boolean | number | string
+}
+
+function resolveTrustProxy(raw: boolean | number | string | undefined): boolean | number | undefined {
+  if (typeof raw === 'boolean' || typeof raw === 'number') return raw
+  if (typeof raw === 'string') {
+    const v = raw.trim().toLowerCase()
+    if (!v || v === 'false' || v === '0') return false
+    if (v === 'true') return true
+    const n = Number(v)
+    if (Number.isInteger(n) && n > 0) return n
+  }
+  return undefined
 }
 
 export function createApiApp(opts: ApiAppOptions = {}) {
@@ -219,6 +232,18 @@ export function createApiApp(opts: ApiAppOptions = {}) {
   const mutationHits = new Map<string, number[]>()
 
   const app = express()
+  const trustProxy = resolveTrustProxy(opts.trustProxy ?? process.env.TRUST_PROXY)
+  if (trustProxy !== undefined) {
+    app.set('trust proxy', trustProxy)
+  }
+
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff')
+    res.setHeader('Referrer-Policy', 'no-referrer')
+    res.setHeader('X-Permitted-Cross-Domain-Policies', 'none')
+    next()
+  })
+
   app.use(express.json({ limit: '64kb' }))
 
   // Protect mutating /api/* routes: Same-Origin check, optional Bearer token, and per-IP rate limit
@@ -594,14 +619,14 @@ export function createApiApp(opts: ApiAppOptions = {}) {
     }
   })
 
-  app.delete('/api/symbols', (req, res) => {
+  app.delete('/api/symbols', async (req, res) => {
     try {
       if (typeof req.query.symbol !== 'string') {
         res.status(400).json({ detail: 'symbol query parameter must be a string' })
         return
       }
       const canonical = normalizeSymbol(req.query.symbol)
-      const removed = pipeline.removeSymbol(canonical)
+      const removed = await paper.runExclusive(() => pipeline.removeSymbol(canonical))
       res.json({ symbol: canonical, removed, symbols: pipeline.symbols })
     } catch (err) {
       res.status(400).json({ detail: err instanceof Error ? err.message : String(err) })
@@ -730,13 +755,17 @@ export function createApiApp(opts: ApiAppOptions = {}) {
     })
   })
 
-  app.post('/api/paper/pause', (_req, res) => {
-    paper.enabled = false
+  app.post('/api/paper/pause', async (_req, res) => {
+    await paper.runExclusive(() => {
+      paper.enabled = false
+    })
     res.json({ enabled: false })
   })
 
-  app.post('/api/paper/resume', (_req, res) => {
-    paper.enabled = true
+  app.post('/api/paper/resume', async (_req, res) => {
+    await paper.runExclusive(() => {
+      paper.enabled = true
+    })
     res.json({ enabled: true })
   })
 
@@ -749,7 +778,7 @@ export function createApiApp(opts: ApiAppOptions = {}) {
     }
   })
 
-  app.post('/api/paper/trading-toggle', (req, res) => {
+  app.post('/api/paper/trading-toggle', async (req, res) => {
     try {
       const body = req.body as { kind?: unknown; key?: unknown; enabled?: unknown }
       if (typeof body?.key !== 'string' || !body.key.trim()) {
@@ -760,17 +789,22 @@ export function createApiApp(opts: ApiAppOptions = {}) {
         res.status(400).json({ detail: 'enabled must be a boolean' })
         return
       }
+      const enabledFlag = body.enabled
       if (body.kind === 'symbol') {
         const canonical = normalizeSymbol(body.key)
-        paper.setSymbolEnabled(canonical, body.enabled)
-        if (!body.enabled) pipeline.dropSymbol(canonical)
+        await paper.runExclusive(() => {
+          paper.setSymbolEnabled(canonical, enabledFlag)
+          if (!enabledFlag) pipeline.dropSymbol(canonical)
+        })
       } else if (body.kind === 'exchange') {
         const ex = body.key.trim().toLowerCase()
         if (!allowedExchanges.has(ex)) {
           res.status(400).json({ detail: `unknown exchange '${body.key}'` })
           return
         }
-        paper.setExchangeEnabled(ex, body.enabled)
+        await paper.runExclusive(() => {
+          paper.setExchangeEnabled(ex, enabledFlag)
+        })
       } else {
         res.status(400).json({ detail: "kind must be 'symbol' or 'exchange'" })
         return
@@ -829,36 +863,39 @@ export function createApiApp(opts: ApiAppOptions = {}) {
     }
   })
 
-  app.patch('/api/settings', (req, res) => {
+  app.patch('/api/settings', async (req, res) => {
     try {
-      applySettingsPatch((req.body ?? {}) as Record<string, unknown>)
-      const [effMin] = paper.effectiveThresholdRange()
-      res.json({
-        threshold_bps: String(settings.net_bps_threshold),
-        rebalance_min_fraction: String(paper.minFraction),
-        trade_notional: String(paper.notional),
-        notional_pct: paper.notionalPct !== null ? String(paper.notionalPct) : null,
-        auto_rebalance: paper.autoRebalance,
-        rebalance_cost_bps: String(paper.rebalanceCostBps),
-        buffer_trades: String(paper.bufferTrades),
-        target_trades: String(paper.targetTrades),
-        fee_ceiling_enabled: paper.feeCeilingEnabled,
-        max_fee_to_margin: String(paper.maxFeeToMargin),
-        min_trade_quote: String(paper.minTradeQuote),
-        liquidity_depth: paper.liquidityDepth,
-        cooldown: paper.cooldown,
-        enabled: paper.enabled,
-        capital: String(paper.capital),
-        base_seed_quote: String(paper.baseSeedQuote),
-        stop_pnl_loss: paper.stopPnlLoss !== null ? String(paper.stopPnlLoss) : null,
-        orderbook_depth: settings.orderbook_depth,
-        poll_interval: settings.poll_interval,
-        stale_after: settings.stale_after,
-        maker_fees: serializeFeeMap(settings.maker_fees),
-        taker_fees: serializeFeeMap(settings.taker_fees),
-        effective_threshold_bps: String(settings.net_bps_threshold + effMin),
-        withdrawal_fees: serializeWithdrawalFees(),
+      const snapshot = await paper.runExclusive(() => {
+        applySettingsPatch((req.body ?? {}) as Record<string, unknown>)
+        const [effMin] = paper.effectiveThresholdRange()
+        return {
+          threshold_bps: String(settings.net_bps_threshold),
+          rebalance_min_fraction: String(paper.minFraction),
+          trade_notional: String(paper.notional),
+          notional_pct: paper.notionalPct !== null ? String(paper.notionalPct) : null,
+          auto_rebalance: paper.autoRebalance,
+          rebalance_cost_bps: String(paper.rebalanceCostBps),
+          buffer_trades: String(paper.bufferTrades),
+          target_trades: String(paper.targetTrades),
+          fee_ceiling_enabled: paper.feeCeilingEnabled,
+          max_fee_to_margin: String(paper.maxFeeToMargin),
+          min_trade_quote: String(paper.minTradeQuote),
+          liquidity_depth: paper.liquidityDepth,
+          cooldown: paper.cooldown,
+          enabled: paper.enabled,
+          capital: String(paper.capital),
+          base_seed_quote: String(paper.baseSeedQuote),
+          stop_pnl_loss: paper.stopPnlLoss !== null ? String(paper.stopPnlLoss) : null,
+          orderbook_depth: settings.orderbook_depth,
+          poll_interval: settings.poll_interval,
+          stale_after: settings.stale_after,
+          maker_fees: serializeFeeMap(settings.maker_fees),
+          taker_fees: serializeFeeMap(settings.taker_fees),
+          effective_threshold_bps: String(settings.net_bps_threshold + effMin),
+          withdrawal_fees: serializeWithdrawalFees(),
+        }
       })
+      res.json(snapshot)
     } catch (err) {
       res.status(400).json({ detail: err instanceof Error ? err.message : String(err) })
     }
@@ -889,7 +926,7 @@ export function createApiApp(opts: ApiAppOptions = {}) {
     }
   })
 
-  app.post('/api/settings/presets/activate', (req, res) => {
+  app.post('/api/settings/presets/activate', async (req, res) => {
     try {
       const body = req.body as { name?: unknown; settings?: unknown }
       const name = validatePresetName(body?.name)
@@ -903,7 +940,9 @@ export function createApiApp(opts: ApiAppOptions = {}) {
         const cleanPatch = sanitizePresetSettings(body.settings)
         nextSettings = { ...preset.settings, ...cleanPatch }
       }
-      applySettingsPatch(nextSettings)
+      await paper.runExclusive(() => {
+        applySettingsPatch(nextSettings)
+      })
       preset.settings = nextSettings
       for (const p of presets) {
         p.is_active = p.name === name
@@ -915,11 +954,15 @@ export function createApiApp(opts: ApiAppOptions = {}) {
   })
 
   app.delete('/api/settings/presets/:name', (req, res) => {
-    const name = req.params.name
-    const idx = presets.findIndex((p) => p.name === name)
-    const deleted = idx !== -1
-    if (deleted) presets.splice(idx, 1)
-    res.json({ name, deleted })
+    try {
+      const name = validatePresetName(req.params.name)
+      const idx = presets.findIndex((p) => p.name === name)
+      const deleted = idx !== -1
+      if (deleted) presets.splice(idx, 1)
+      res.json({ name, deleted })
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : String(err) })
+    }
   })
 
   // Global Express JSON error handler (handles malformed JSON, oversized payloads, unexpected errors)

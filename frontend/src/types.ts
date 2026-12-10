@@ -44,6 +44,7 @@ export interface PaperTrade {
   pnl: string
   fees: string
   net_bps: string
+  round_trip_cost?: string
   ts: string
 }
 
@@ -72,7 +73,6 @@ export interface PaperState {
     by_exchange: Record<string, string>
     grand: string
   }
-  /** Stop trading when net PnL reaches this profit (null = no limit). */
   /** Stop trading when net PnL falls this far below zero (null = no limit). */
   stop_pnl_loss: string | null
   /** Why trading is currently halted on PnL grounds, if it is. */

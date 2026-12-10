@@ -3,7 +3,14 @@ import assert from 'node:assert/strict'
 import type { AddressInfo } from 'node:net'
 import { createApiApp, parseFiniteNum } from '../server.ts'
 import { createDefaultSettings } from './config.ts'
-import { isTransientNetworkError, VenueBackoff } from './exchanges.ts'
+import {
+  findKrakenEntry,
+  isTransientNetworkError,
+  parseBigOneBatchTickers,
+  parseBybitBatchTickers,
+  parseGateBatchTickers,
+  VenueBackoff,
+} from './exchanges.ts'
 import { filterOutlierPrices, PaperEngine } from './paper.ts'
 import { MarketPipeline } from './scanner.ts'
 import { computeSpread, crossingSpreads, estimateSlippage, THIN_BOOK_SLIPPAGE } from './spread.ts'
@@ -468,4 +475,235 @@ test('transient timeout errors trigger VenueBackoff and are handled silently by 
     console.warn = origWarn
   }
 })
+
+test('cumulative gross PnL remains accurate past MAX_TRADES=200 and avoids false stop-loss', async () => {
+  const settings = createDefaultSettings()
+  settings.net_bps_threshold = 10
+  settings.opportunity_cooldown = 0
+  settings.paper_auto_rebalance = false
+  settings.paper_notional_pct = null
+  settings.paper_trade_notional = 100
+  settings.paper_starting_quote = 100_000
+  settings.paper_base_seed_quote = 100_000
+  settings.paper_stop_pnl_loss = 5
+  const paper = new PaperEngine(settings)
+  paper.seed(['gate', 'kraken'])
+  paper.registerSymbol('BTC/USDT', 100, ['gate', 'kraken'])
+  paper.seedSymbolBase('BTC/USDT')
+
+  const buyTick: Tick = { exchange: 'gate', symbol: 'BTC/USDT', bid: 99.9, ask: 100, last: 100, tsMs: Date.now() }
+  const sellTick: Tick = { exchange: 'kraken', symbol: 'BTC/USDT', bid: 102, ask: 102.1, last: 102, tsMs: Date.now() }
+  const buyBook: OrderBook = { exchange: 'gate', symbol: 'BTC/USDT', bids: [{ price: 99.9, size: 100 }], asks: [{ price: 100, size: 100 }] }
+  const sellBook: OrderBook = { exchange: 'kraken', symbol: 'BTC/USDT', bids: [{ price: 102, size: 100 }], asks: [{ price: 102.1, size: 100 }] }
+  const spread = computeSpread({
+    symbol: 'BTC/USDT',
+    buyBook,
+    sellBook,
+    buyFee: { maker: 0.002, taker: 0.002 },
+    sellFee: { maker: 0.0016, taker: 0.0026 },
+    notional: 100,
+    depth: 5,
+    roundTrip: true,
+  })
+
+  let expectedSum = 0
+  for (let i = 0; i < 215; i++) {
+    const t = await paper.execute({ ...spread }, buyTick, sellTick, { buyBook, sellBook })
+    assert.ok(t, `trade ${i} should execute`)
+    expectedSum += t.pnl
+  }
+  assert.equal(paper.trades.length, 200, 'UI trade history stays capped at 200')
+  assert.ok(
+    Math.abs(paper.totalPnl() - expectedSum) < 1e-4,
+    `cumulative totalPnl (${paper.totalPnl()}) must equal full 215-trade sum (${expectedSum})`,
+  )
+  assert.equal(paper.stopReason(), null)
+})
+
+test('PaperEngine aborts execution when attached connector fails to fetch orderbook (no blind top-of-book fill)', async () => {
+  const settings = createDefaultSettings()
+  settings.net_bps_threshold = 10
+  const paper = new PaperEngine(settings)
+  paper.seed(['gate', 'kraken'])
+  paper.registerSymbol('BTC/USDT', 100, ['gate', 'kraken'])
+  paper.seedSymbolBase('BTC/USDT')
+
+  const okConn = (name: string, ask: number, bid: number): ExchangeConnector => ({
+    name,
+    getTicker: async () => ({ exchange: name, symbol: 'BTC/USDT', bid, ask, last: ask, tsMs: Date.now() }),
+    getOrderbook: async () => ({ exchange: name, symbol: 'BTC/USDT', bids: [{ price: bid, size: 100 }], asks: [{ price: ask, size: 100 }] }),
+  })
+  const failingConn: ExchangeConnector = {
+    name: 'kraken',
+    getTicker: async () => ({ exchange: 'kraken', symbol: 'BTC/USDT', bid: 102, ask: 102.1, last: 102, tsMs: Date.now() }),
+    getOrderbook: async () => {
+      throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+    },
+  }
+  paper.attachConnectors({ gate: okConn('gate', 100, 99.9), kraken: failingConn })
+
+  const buyTick: Tick = { exchange: 'gate', symbol: 'BTC/USDT', bid: 99.9, ask: 100, last: 100, tsMs: Date.now() }
+  const sellTick: Tick = { exchange: 'kraken', symbol: 'BTC/USDT', bid: 102, ask: 102.1, last: 102, tsMs: Date.now() }
+  const spread = computeSpread({
+    symbol: 'BTC/USDT',
+    buyBook: { exchange: 'gate', symbol: 'BTC/USDT', bids: [{ price: 99.9, size: 10 }], asks: [{ price: 100, size: 10 }] },
+    sellBook: { exchange: 'kraken', symbol: 'BTC/USDT', bids: [{ price: 102, size: 10 }], asks: [{ price: 102.1, size: 10 }] },
+    buyFee: { maker: 0.002, taker: 0.002 },
+    sellFee: { maker: 0.0016, taker: 0.0026 },
+    notional: 370,
+    depth: 5,
+    roundTrip: true,
+  })
+
+  const filled = await paper.execute(spread, buyTick, sellTick)
+  assert.equal(filled, null, 'must abort fill when live orderbook fetch fails')
+  assert.equal(paper.trades.length, 0)
+})
+
+test('PaperEngine fetches orderbooks outside AsyncMutex so concurrent transfers are never stalled by slow I/O', async () => {
+  const settings = createDefaultSettings()
+  settings.net_bps_threshold = 10
+  const paper = new PaperEngine(settings)
+  paper.seed(['gate', 'kraken'])
+  paper.registerSymbol('BTC/USDT', 100, ['gate', 'kraken'])
+  paper.seedSymbolBase('BTC/USDT')
+
+  let releaseBook!: () => void
+  const bookGate = new Promise<void>((resolve) => {
+    releaseBook = resolve
+  })
+
+  const slowConn = (name: string, ask: number, bid: number): ExchangeConnector => ({
+    name,
+    getTicker: async () => ({ exchange: name, symbol: 'BTC/USDT', bid, ask, last: ask, tsMs: Date.now() }),
+    getOrderbook: async () => {
+      await bookGate
+      return { exchange: name, symbol: 'BTC/USDT', bids: [{ price: bid, size: 100 }], asks: [{ price: ask, size: 100 }] }
+    },
+  })
+  paper.attachConnectors({
+    gate: slowConn('gate', 100, 99.9),
+    kraken: slowConn('kraken', 102.1, 102),
+  })
+
+  const buyTick: Tick = { exchange: 'gate', symbol: 'BTC/USDT', bid: 99.9, ask: 100, last: 100, tsMs: Date.now() }
+  const sellTick: Tick = { exchange: 'kraken', symbol: 'BTC/USDT', bid: 102, ask: 102.1, last: 102, tsMs: Date.now() }
+  const spread = computeSpread({
+    symbol: 'BTC/USDT',
+    buyBook: { exchange: 'gate', symbol: 'BTC/USDT', bids: [{ price: 99.9, size: 100 }], asks: [{ price: 100, size: 100 }] },
+    sellBook: { exchange: 'kraken', symbol: 'BTC/USDT', bids: [{ price: 102, size: 100 }], asks: [{ price: 102.1, size: 100 }] },
+    buyFee: { maker: 0.002, taker: 0.002 },
+    sellFee: { maker: 0.0016, taker: 0.0026 },
+    notional: 370,
+    depth: 5,
+    roundTrip: true,
+  })
+
+  const execPromise = paper.execute(spread, buyTick, sellTick)
+  // Transfer must complete immediately while getOrderbook() is still awaiting bookGate
+  const transferOk = await paper.transferLocked('USDT', 'gate', 'kraken', 10)
+  assert.equal(transferOk, true)
+
+  releaseBook()
+  const trade = await execPromise
+  assert.ok(trade)
+})
+
+test('batch ticker parsers and Kraken legacy key fallback handle exchange payload formats', () => {
+  const krakenResult = {
+    XXBTZUSD: { a: ['60010'], b: ['60000'] },
+    XDGUSDT: { a: ['0.151'], b: ['0.150'] },
+  }
+  assert.deepEqual(findKrakenEntry(krakenResult, 'BTC/USD'), { a: ['60010'], b: ['60000'] })
+  assert.deepEqual(findKrakenEntry(krakenResult, 'DOGE/USDT'), { a: ['0.151'], b: ['0.150'] })
+
+  const gate = parseGateBatchTickers(
+    [
+      { currency_pair: 'BTC_USDT', highest_bid: '60000', lowest_ask: '60005', last: '60002' },
+      { currency_pair: 'OTHER_USDT', highest_bid: '1', lowest_ask: '2', last: '1.5' },
+    ],
+    ['BTC/USDT', 'SOL/USDT'],
+    1234,
+  )
+  assert.equal(gate.ticks.length, 1)
+  assert.equal(gate.ticks[0].symbol, 'BTC/USDT')
+  assert.equal(gate.foundPairs.has('BTC_USDT'), true)
+
+  const bigone = parseBigOneBatchTickers(
+    {
+      code: 0,
+      data: [{ asset_pair_name: 'ETH-USDT', bid: { price: '3000' }, ask: { price: '3001' }, close: '3000.5' }],
+    },
+    ['ETH/USDT'],
+    1234,
+  )
+  assert.equal(bigone.ticks.length, 1)
+  assert.equal(bigone.ticks[0].exchange, 'bigone')
+
+  const bybit = parseBybitBatchTickers(
+    {
+      retCode: 0,
+      result: { list: [{ symbol: 'SOLUSDT', bid1Price: '150', ask1Price: '150.2', lastPrice: '150.1' }] },
+    },
+    ['SOL/USDT'],
+    1234,
+  )
+  assert.equal(bybit.ticks.length, 1)
+  assert.equal(bybit.ticks[0].symbol, 'SOL/USDT')
+})
+
+test('seedAll clears stale opportunities, deduplicates repeated routes, and API validates DELETE preset + emits security headers', async () => {
+  const settings = createDefaultSettings()
+  settings.symbols = ['BTC/USDT']
+  settings.net_bps_threshold = 10
+  settings.opportunity_cooldown = 10
+  const paper = new PaperEngine(settings)
+  paper.enabled = false
+
+  const makeConn = (name: string, bid: number, ask: number): ExchangeConnector => ({
+    name,
+    getTicker: async () => ({ exchange: name, symbol: 'BTC/USDT', bid, ask, last: bid, tsMs: Date.now() }),
+    getOrderbook: async () => ({
+      exchange: name,
+      symbol: 'BTC/USDT',
+      bids: [{ price: bid, size: 100 }],
+      asks: [{ price: ask, size: 100 }],
+    }),
+  })
+  const pipeline = new MarketPipeline(
+    settings,
+    { gate: makeConn('gate', 99.9, 100), kraken: makeConn('kraken', 102, 102.1) },
+    paper,
+  )
+
+  await pipeline.seedAll()
+  assert.equal(pipeline.opportunities.length, 1, 'initial scan logs the opportunity once')
+  await pipeline.scanPool()
+  assert.equal(pipeline.opportunities.length, 1, 'duplicate persistent spread within cooldown is deduplicated')
+
+  // Resetting clears stale opportunities before re-scanning (disable symbol so new scan stays empty)
+  paper.setSymbolEnabled('BTC/USDT', false)
+  await pipeline.seedAll()
+  assert.equal(pipeline.opportunities.length, 0)
+
+  // Verify security headers & DELETE preset name validation
+  const { app } = createApiApp()
+  const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s))
+  })
+  const { port } = server.address() as AddressInfo
+  try {
+    const healthRes = await fetch(`http://127.0.0.1:${port}/health`)
+    assert.equal(healthRes.headers.get('x-content-type-options'), 'nosniff')
+    assert.equal(healthRes.headers.get('referrer-policy'), 'no-referrer')
+
+    const badDel = await fetch(`http://127.0.0.1:${port}/api/settings/presets/${encodeURIComponent('bad..name')}`, {
+      method: 'DELETE',
+    })
+    assert.equal(badDel.status, 400)
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+})
+
 

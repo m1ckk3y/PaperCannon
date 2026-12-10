@@ -1107,11 +1107,11 @@ select.paper-transfer__field option {
 }
 
 .drawer__error {
-  padding: 10px 12px;
+  padding: 10px 20px;
   background: var(--red-faint);
   color: var(--red);
   font-size: 11px;
-  border: 1px solid rgba(244, 63, 94, 0.35);
+  border-top: 1px solid rgba(244, 63, 94, 0.35);
 }
 
 .drawer__footer {

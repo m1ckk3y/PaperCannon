@@ -16,6 +16,9 @@ const MAX_BOOK_CACHE = 256
 const MAX_POLL_INTERVAL_MS = 3_600_000
 const MIN_POLL_INTERVAL_MS = 500
 const WARN_THROTTLE_MS = 60_000
+const OPP_DEDUP_MIN_MS = 10_000
+const OPP_DEDUP_BPS_DELTA = 5
+const MAX_OPP_DEDUP_KEYS = 256
 
 export class MarketPipeline {
   symbols: string[]
@@ -30,6 +33,7 @@ export class MarketPipeline {
   private opMutex = new AsyncMutex()
   private scanMutex = new AsyncMutex()
   private lastWarnMs = new Map<string, number>()
+  private lastOppLogged = new Map<string, { tsMs: number; netBps: number }>()
 
   constructor(
     public settings: RuntimeSettings,
@@ -56,6 +60,7 @@ export class MarketPipeline {
   async listingAndPrice(
     symbol: string,
     allowedExchanges?: string[],
+    options?: { skipPaperVenueRegister?: boolean },
   ): Promise<{ venues: string[]; price: number }> {
     const names = allowedExchanges ?? Object.keys(this.connectors)
     const venues: string[] = []
@@ -77,7 +82,7 @@ export class MarketPipeline {
         if (mid > 0) {
           venues.push(name)
           mids.push(mid)
-          this.recordTick(tick)
+          this.recordTick(tick, { skipPaperVenueRegister: options?.skipPaperVenueRegister })
         }
       }
     }
@@ -85,7 +90,7 @@ export class MarketPipeline {
     return { venues, price: filterOutlierPrices(mids) }
   }
 
-  recordTick(tick: Tick): void {
+  recordTick(tick: Tick, options?: { skipPaperVenueRegister?: boolean }): void {
     // Never resurrect a symbol that was removed while an in-flight ticker request was pending
     if (!this.symbols.includes(tick.symbol)) return
     let byEx = this.pool.get(tick.symbol)
@@ -94,9 +99,14 @@ export class MarketPipeline {
       this.pool.set(tick.symbol, byEx)
     }
     byEx.set(tick.exchange, tick)
+    if (options?.skipPaperVenueRegister) return
     const mid = (tick.bid + tick.ask) / 2
     if (mid > 0 && !this.paper.hasListedVenue(tick.symbol, tick.exchange)) {
-      this.paper.addListedVenue(tick.symbol, tick.exchange, mid)
+      void this.paper.runExclusive(() => {
+        if (this.symbols.includes(tick.symbol)) {
+          this.paper.addListedVenue(tick.symbol, tick.exchange, mid)
+        }
+      })
     }
   }
 
@@ -106,6 +116,10 @@ export class MarketPipeline {
         this.paper.isExchangeEnabled(ex),
       )
 
+      this.opportunities = []
+      this.pairSpreads.clear()
+      this.lastOppLogged.clear()
+
       await this.paper.runExclusive(() => {
         this.paper.reset()
         this.paper.seed(enabledExchanges)
@@ -114,17 +128,26 @@ export class MarketPipeline {
       const watched = this.symbols.filter((s) => this.paper.isSymbolEnabled(s))
       const probed = await Promise.all(
         watched.map(async (symbol) => {
-          const { venues, price } = await this.listingAndPrice(symbol, enabledExchanges)
+          const { venues, price } = await this.listingAndPrice(symbol, enabledExchanges, {
+            skipPaperVenueRegister: true,
+          })
           return { symbol, venues, price }
         }),
       )
 
+      // Register USDT-quoted pairs first so cross-pairs (e.g. DOGE/BTC) resolve reference prices cleanly
+      const ordered = [...probed].sort((a, b) => {
+        const aUsdt = a.symbol.endsWith('/USDT') ? 0 : 1
+        const bUsdt = b.symbol.endsWith('/USDT') ? 0 : 1
+        return aUsdt - bUsdt
+      })
+
       await this.paper.runExclusive(() => {
-        for (const { symbol, venues, price } of probed) {
+        for (const { symbol, venues, price } of ordered) {
           if (!this.symbols.includes(symbol)) continue
           this.paper.registerSymbol(symbol, price, venues)
         }
-        for (const { symbol } of probed) {
+        for (const { symbol } of ordered) {
           if (!this.symbols.includes(symbol)) continue
           this.paper.seedSymbolBase(symbol)
         }
@@ -140,7 +163,9 @@ export class MarketPipeline {
       const enabledExchanges = Object.keys(this.connectors).filter((ex) =>
         this.paper.isExchangeEnabled(ex),
       )
-      const { venues, price } = await this.listingAndPrice(canonical, enabledExchanges)
+      const { venues, price } = await this.listingAndPrice(canonical, enabledExchanges, {
+        skipPaperVenueRegister: true,
+      })
       if (!this.symbols.includes(canonical)) return false
       await this.paper.runExclusive(() => {
         this.paper.registerSymbol(canonical, price, venues)
@@ -170,6 +195,12 @@ export class MarketPipeline {
   dropSymbol(symbol: string): void {
     this.pairSpreads.delete(symbol)
     this.opportunities = this.opportunities.filter((o) => o.symbol !== symbol)
+    const suffix = `:${symbol}`
+    for (const key of this.lastOppLogged.keys()) {
+      if (key.endsWith(suffix)) {
+        this.lastOppLogged.delete(key)
+      }
+    }
   }
 
   start(): void {
@@ -410,6 +441,7 @@ export class MarketPipeline {
         results.sort((a, b) => b.net_bps - a.net_bps)
         this.pairSpreads.set(symbol, results)
 
+        const oppCooldownMs = Math.max(OPP_DEDUP_MIN_MS, this.settings.opportunity_cooldown * 1000)
         for (const res of results) {
           if (res.net_bps > this.settings.net_bps_threshold) {
             const buyTick = liveTicks[res.buy_exchange]
@@ -420,8 +452,22 @@ export class MarketPipeline {
                 sellBook: realBooks.get(res.sell_exchange),
               })
             }
-            this.opportunities.unshift(res)
-            if (this.opportunities.length > MAX_OPPS) this.opportunities.pop()
+            const oppKey = `${res.buy_exchange}:${res.sell_exchange}:${res.symbol}`
+            const prevOpp = this.lastOppLogged.get(oppKey)
+            const logNow = Date.now()
+            const shouldLog =
+              !prevOpp ||
+              logNow - prevOpp.tsMs >= oppCooldownMs ||
+              res.net_bps >= prevOpp.netBps + OPP_DEDUP_BPS_DELTA
+            if (shouldLog) {
+              this.lastOppLogged.set(oppKey, { tsMs: logNow, netBps: res.net_bps })
+              if (this.lastOppLogged.size > MAX_OPP_DEDUP_KEYS) {
+                const oldestKey = this.lastOppLogged.keys().next().value
+                if (oldestKey !== undefined) this.lastOppLogged.delete(oldestKey)
+              }
+              this.opportunities.unshift(res)
+              if (this.opportunities.length > MAX_OPPS) this.opportunities.pop()
+            }
           }
         }
       }

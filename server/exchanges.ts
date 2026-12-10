@@ -1,4 +1,4 @@
-import { toExchangeSymbol } from './symbols.ts'
+import { parseSymbol, toExchangeSymbol } from './symbols.ts'
 import type { ExchangeConnector, OrderBook, OrderBookLevel, Tick } from './types.ts'
 
 const BROWSER_UA =
@@ -135,6 +135,158 @@ function parseLevels(raw: unknown, depth: number): OrderBookLevel[] {
   return out
 }
 
+const KRAKEN_LEGACY_ASSET: Record<string, string[]> = {
+  BTC: ['XBT', 'XXBT'],
+  DOGE: ['XDG', 'XXDG'],
+  ETH: ['XETH'],
+  LTC: ['XLTC'],
+  XRP: ['XXRP'],
+  XLM: ['XXLM'],
+  USD: ['ZUSD'],
+  EUR: ['ZEUR'],
+}
+
+/** Resolve a Kraken result entry even when Kraken returns legacy XXBT/XDG/ZUSD keys. */
+export function findKrakenEntry<T>(
+  result: Record<string, T>,
+  canonicalSymbol: string,
+): T | undefined {
+  const pair = toExchangeSymbol(canonicalSymbol, 'kraken')
+  if (result[pair] !== undefined) return result[pair]
+  const compact = pair.replace('/', '')
+  if (result[compact] !== undefined) return result[compact]
+
+  const { base, quote } = parseSymbol(canonicalSymbol)
+  const baseAliases = [base, ...(KRAKEN_LEGACY_ASSET[base] ?? [])]
+  const quoteAliases = [quote, ...(KRAKEN_LEGACY_ASSET[quote] ?? [])]
+  for (const b of baseAliases) {
+    for (const q of quoteAliases) {
+      const slash = `${b}/${q}`
+      if (result[slash] !== undefined) return result[slash]
+      const joined = `${b}${q}`
+      if (result[joined] !== undefined) return result[joined]
+    }
+  }
+  return undefined
+}
+
+export function parseGateBatchTickers(
+  data: unknown,
+  symbols: string[],
+  now = Date.now(),
+): { ticks: Tick[]; foundPairs: Set<string>; totalEntries: number } {
+  const ticks: Tick[] = []
+  const foundPairs = new Set<string>()
+  if (!Array.isArray(data)) return { ticks, foundPairs, totalEntries: 0 }
+
+  const byPair = new Map<string, string>()
+  for (const sym of symbols) {
+    byPair.set(toExchangeSymbol(sym, 'gate'), sym)
+  }
+
+  for (const raw of data) {
+    const entry = raw as {
+      currency_pair?: string
+      highest_bid?: string
+      lowest_ask?: string
+      last?: string
+    }
+    if (!entry?.currency_pair) continue
+    const sym = byPair.get(entry.currency_pair)
+    if (!sym) continue
+    foundPairs.add(entry.currency_pair)
+    const bid = parseNum(entry.highest_bid)
+    const ask = parseNum(entry.lowest_ask)
+    const last = entry.last ? parseNum(entry.last) : null
+    if (bid > 0 && ask > 0) {
+      ticks.push({ exchange: 'gate', symbol: sym, bid, ask, last, tsMs: now })
+    }
+  }
+  return { ticks, foundPairs, totalEntries: data.length }
+}
+
+export function parseBigOneBatchTickers(
+  data: unknown,
+  symbols: string[],
+  now = Date.now(),
+): { ticks: Tick[]; foundPairs: Set<string>; totalEntries: number } {
+  const ticks: Tick[] = []
+  const foundPairs = new Set<string>()
+  const body = data as {
+    code?: number
+    data?: Array<{
+      asset_pair_name?: string
+      bid?: { price?: string }
+      ask?: { price?: string }
+      close?: string
+    }>
+  }
+  if ((body?.code ?? 0) !== 0 || !Array.isArray(body?.data)) {
+    return { ticks, foundPairs, totalEntries: 0 }
+  }
+
+  const byPair = new Map<string, string>()
+  for (const sym of symbols) {
+    byPair.set(toExchangeSymbol(sym, 'bigone'), sym)
+  }
+
+  for (const entry of body.data) {
+    if (!entry?.asset_pair_name) continue
+    const sym = byPair.get(entry.asset_pair_name)
+    if (!sym) continue
+    foundPairs.add(entry.asset_pair_name)
+    const bid = parseNum(entry.bid?.price)
+    const ask = parseNum(entry.ask?.price)
+    const last = entry.close ? parseNum(entry.close) : null
+    if (bid > 0 && ask > 0) {
+      ticks.push({ exchange: 'bigone', symbol: sym, bid, ask, last, tsMs: now })
+    }
+  }
+  return { ticks, foundPairs, totalEntries: body.data.length }
+}
+
+export function parseBybitBatchTickers(
+  data: unknown,
+  symbols: string[],
+  now = Date.now(),
+): { ticks: Tick[]; foundPairs: Set<string>; totalEntries: number } {
+  const ticks: Tick[] = []
+  const foundPairs = new Set<string>()
+  const body = data as {
+    retCode?: number
+    result?: {
+      list?: Array<{
+        symbol?: string
+        bid1Price?: string
+        ask1Price?: string
+        lastPrice?: string
+      }>
+    }
+  }
+  if (body?.retCode !== 0 || !Array.isArray(body?.result?.list)) {
+    return { ticks, foundPairs, totalEntries: 0 }
+  }
+
+  const byPair = new Map<string, string>()
+  for (const sym of symbols) {
+    byPair.set(toExchangeSymbol(sym, 'bybit'), sym)
+  }
+
+  for (const entry of body.result.list) {
+    if (!entry?.symbol) continue
+    const sym = byPair.get(entry.symbol)
+    if (!sym) continue
+    foundPairs.add(entry.symbol)
+    const bid = parseNum(entry.bid1Price)
+    const ask = parseNum(entry.ask1Price)
+    const last = entry.lastPrice ? parseNum(entry.lastPrice) : null
+    if (bid > 0 && ask > 0) {
+      ticks.push({ exchange: 'bybit', symbol: sym, bid, ask, last, tsMs: now })
+    }
+  }
+  return { ticks, foundPairs, totalEntries: body.result.list.length }
+}
+
 /** Bounded TTL cache for unlisted pairs so memory never grows unboundedly. */
 class MissingCache {
   private map = new Map<string, number>()
@@ -191,8 +343,7 @@ class KrakenConnector implements ExchangeConnector {
         const now = Date.now()
         const ticks: Tick[] = []
         for (const sym of valid) {
-          const pair = toExchangeSymbol(sym, this.name)
-          const entry = result[pair] ?? result[pair.replace('/', '')]
+          const entry = findKrakenEntry(result, sym)
           if (!entry) continue
           const ask = parseNum(entry.a?.[0])
           const bid = parseNum(entry.b?.[0])
@@ -233,7 +384,7 @@ class KrakenConnector implements ExchangeConnector {
         throw new Error(`Kraken error: ${obj.error.join(', ')}`)
       }
       const result = obj.result ?? {}
-      const entry = result[pair] ?? result[pair.replace('/', '')]
+      const entry = findKrakenEntry(result, symbol)
       if (!entry) throw new Error(`no ticker data for ${pair}`)
       const ask = parseNum(entry.a?.[0])
       const bid = parseNum(entry.b?.[0])
@@ -254,7 +405,7 @@ class KrakenConnector implements ExchangeConnector {
       )
       const obj = data as { result?: Record<string, { bids?: unknown[]; asks?: unknown[] }> }
       const result = obj.result ?? {}
-      const entry = result[pair] ?? result[pair.replace('/', '')]
+      const entry = findKrakenEntry(result, symbol)
       if (!entry) throw new Error(`no orderbook for ${pair}`)
       return {
         exchange: this.name,
@@ -270,6 +421,30 @@ class GateConnector implements ExchangeConnector {
   readonly name = 'gate'
   private missing = new MissingCache()
   private backoff = new VenueBackoff()
+
+  async getTickers(symbols: string[]): Promise<Tick[]> {
+    const valid = symbols.filter((s) => !this.missing.has(toExchangeSymbol(s, this.name)))
+    if (valid.length === 0) return []
+    if (valid.length === 1) {
+      try {
+        return [await this.getTicker(valid[0])]
+      } catch (err) {
+        if (err instanceof VenueUnavailableError) return []
+        throw err
+      }
+    }
+    return runWithBackoff(this.name, this.backoff, async () => {
+      const { data } = await fetchJson('https://api.gateio.ws/api/v4/spot/tickers')
+      const { ticks, foundPairs, totalEntries } = parseGateBatchTickers(data, valid)
+      if (totalEntries > 50) {
+        for (const sym of valid) {
+          const pair = toExchangeSymbol(sym, this.name)
+          if (!foundPairs.has(pair)) this.missing.mark(pair)
+        }
+      }
+      return ticks
+    })
+  }
 
   async getTicker(symbol: string): Promise<Tick> {
     const pair = toExchangeSymbol(symbol, this.name)
@@ -390,6 +565,30 @@ class BigOneConnector implements ExchangeConnector {
   readonly name = 'bigone'
   private missing = new MissingCache()
   private backoff = new VenueBackoff()
+
+  async getTickers(symbols: string[]): Promise<Tick[]> {
+    const valid = symbols.filter((s) => !this.missing.has(toExchangeSymbol(s, this.name)))
+    if (valid.length === 0) return []
+    if (valid.length === 1) {
+      try {
+        return [await this.getTicker(valid[0])]
+      } catch (err) {
+        if (err instanceof VenueUnavailableError) return []
+        throw err
+      }
+    }
+    return runWithBackoff(this.name, this.backoff, async () => {
+      const { data } = await fetchJson('https://big.one/api/v3/asset_pairs/tickers')
+      const { ticks, foundPairs, totalEntries } = parseBigOneBatchTickers(data, valid)
+      if (totalEntries > 50) {
+        for (const sym of valid) {
+          const pair = toExchangeSymbol(sym, this.name)
+          if (!foundPairs.has(pair)) this.missing.mark(pair)
+        }
+      }
+      return ticks
+    })
+  }
 
   async getTicker(symbol: string): Promise<Tick> {
     const pair = toExchangeSymbol(symbol, this.name)
@@ -528,6 +727,30 @@ class BybitConnector implements ExchangeConnector {
   readonly name = 'bybit'
   private backoff = new VenueBackoff()
   private missing = new MissingCache()
+
+  async getTickers(symbols: string[]): Promise<Tick[]> {
+    const valid = symbols.filter((s) => !this.missing.has(toExchangeSymbol(s, this.name)))
+    if (valid.length === 0) return []
+    return runWithBackoff(this.name, this.backoff, async () => {
+      try {
+        const { data } = await fetchJson('https://api.bybit.com/v5/market/tickers?category=spot')
+        const { ticks, foundPairs, totalEntries } = parseBybitBatchTickers(data, valid)
+        if (totalEntries > 50) {
+          for (const sym of valid) {
+            const pair = toExchangeSymbol(sym, this.name)
+            if (!foundPairs.has(pair)) this.missing.mark(pair)
+          }
+        }
+        return ticks
+      } catch (err) {
+        if (err instanceof ExchangeFetchError && (err.status === 403 || err.isNonJson)) {
+          this.backoff.recordHardBlock()
+          throw new VenueUnavailableError('Bybit temporarily geo-blocked')
+        }
+        throw err
+      }
+    })
+  }
 
   async getTicker(symbol: string): Promise<Tick> {
     const pair = toExchangeSymbol(symbol, this.name)

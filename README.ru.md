@@ -10,14 +10,14 @@
 
 | Биржа | Формат пары | Публичные REST-эндпоинты |
 |---|---|---|
-| Kraken | `BTC/USDT` (маппинг `BTC` -> `XBT`, `DOGE` -> `XDG`) | `/0/public/Ticker`, `/0/public/Depth` |
-| Gate.io | `BTC_USDT` | `/api/v4/spot/tickers`, `/api/v4/spot/order_book` |
+| Kraken | `BTC/USDT` (поддержка legacy-ключей `XBT`/`XXBT`/`XDG`/`ZUSD`) | `/0/public/Ticker` (пакетный), `/0/public/Depth` |
+| Gate.io | `BTC_USDT` | `/api/v4/spot/tickers` (пакетный), `/api/v4/spot/order_book` |
 | SafeTrade | `btcusdt` | `/api/v2/peatio/public/markets/{market}/tickers`, `/depth` |
-| LBank | `btc_usdt` | `/v2/ticker/24hr.do`, `/v2/depth.do` |
-| BigONE | `BTC-USDT` | `/api/v3/asset_pairs/{pair}/ticker`, `/depth` |
-| Bybit | `BTCUSDT` | `/v5/market/tickers`, `/v5/market/orderbook` |
+| LBank | `btc_usdt` | `/v2/depth.do` |
+| BigONE | `BTC-USDT` | `/api/v3/asset_pairs/tickers` (пакетный), `/depth` |
+| Bybit | `BTCUSDT` | `/v5/market/tickers` (пакетный), `/v5/market/orderbook` |
 
-API-ключи не требуются — все рыночные данные берутся из публичных эндпоинтов. Коннекторы кэшируют отсутствующие/делистнутые пары на 30 минут (`MissingCache`) и автоматически уходят в паузу на 5 минут при геоблокировке или Cloudflare-ответах (например, `403` от Bybit в ограниченных регионах или challenge от SafeTrade).
+API-ключи не требуются — все рыночные данные берутся из публичных эндпоинтов. Коннекторы кэшируют отсутствующие/делистнутые пары на 30 минут (`MissingCache`), применяют экспоненциальную паузу при временных таймаутах/429/5xx и автоматически уходят в паузу на 5 минут при геоблокировке или Cloudflare-ответах (например, `403` от Bybit в ограниченных регионах или challenge от SafeTrade).
 
 ## Структура проекта
 
@@ -37,11 +37,13 @@ frontend/
   index.html             # Точка входа HTML и метаданные
   vite.config.ts         # Конфигурация Vite 8 (host 0.0.0.0, port 3000, HMR отключён)
   src/
-    App.tsx              # Интерфейс дашборда, таблица котировок, логи, панель paper-trading, Settings drawer
+    App.tsx              # Корневой компонент дашборда, поллинг состояния и переключение темы
     App.css              # Адаптивные стили тёмной/светлой темы и таблиц
     index.css            # CSS-переменные темы, типографика и базовые стили
     theme.ts             # Хелпер сохранения темы в localStorage (ключ arb.theme)
     types.ts             # Типы ответов API на фронтенде
+    components/          # Header, HeroStrip, TickersPanel, TradesPanel, OpportunitiesPanel, PaperSidebar, SettingsDrawer
+    utils/format.ts      # Утилиты форматирования чисел, bps, времени и пресетов
 ```
 
 ## Быстрый старт
@@ -75,6 +77,7 @@ npm start
 | `ARBITRAGE_PAPER_BASE_SEED_QUOTE` | `1000` | Эквивалент в `USDT` для каждого базового актива при стартовом засеве на биржу |
 | `ARBITRAGE_PAPER_NOTIONAL_PCT` | `0.37` | Размер сделки как доля от стартового капитала (`0.37` = 37%) |
 | `ARBITRAGE_PAPER_REBALANCE_TARGET` | `3` | Целевой запас актива после ленивой ребалансировки (в кратных сделках) |
+| `TRUST_PROXY` | *(не задано)* | Настройка Express `trust proxy` (`true` или число прокси, например `1`) при работе за обратным прокси |
 
 ## Обзор интерфейса
 
@@ -130,7 +133,7 @@ npm start
 1. Пересекаются списки сетей обеих бирж по каноническим именам (с учётом алиасов вроде `BSC`/`BEP20`, `TRC20`/`TRON`, `ERC20`/`ETH`, `SOL`/`SPL`, `ARBITRUM ONE` и др.).
 2. Отбираются только сети с `wd: true` на `A` и `dep: true` на `B`.
 3. Выбирается самая дешёвая доступная сеть; если общей сети нет, не хватает баланса или сумма меньше минимума — перевод безопасно отклоняется.
-4. С источника списывается полная сумма `amount`, получателю зачисляется `amount - fee`, а комиссия фиксируется в `withdrawal_fees_paid` и `withdrawal_fees_breakdown`.
+4. С источника списывается `amount + fee`, получателю зачисляется полная сумма `amount`, а комиссия фиксируется в `withdrawal_fees_paid` и `withdrawal_fees_breakdown`.
 
 ## Ключевые инварианты paper-движка
 
@@ -158,7 +161,7 @@ npm start
 ## Тесты и линтинг
 
 ```bash
-npm test       # 12 юнит- и API-тестов (tsx --test server/engine.test.ts)
+npm test       # 18 юнит- и API-тестов (tsx --test server/engine.test.ts)
 npm run lint   # oxlint + tsc --noEmit для фронтенда и сервера
 ```
 

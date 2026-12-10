@@ -3,7 +3,7 @@ import {
   DEFAULT_WITHDRAWAL_FEES,
   normalizeNetwork,
 } from './config.ts'
-import { VenueUnavailableError } from './exchanges.ts'
+import { isTransientNetworkError, VenueUnavailableError } from './exchanges.ts'
 import { AsyncMutex } from './mutex.ts'
 import { parseSymbol } from './symbols.ts'
 import type {
@@ -98,6 +98,9 @@ export class PaperEngine {
   private nextTransferId = 1
   private thresholdRangeCache: [number, number] | null = null
   private lastWarnMs = new Map<string, number>()
+  private cumulativeGrossPnl = 0
+  private cumulativeTradeCount = 0
+  private symbolPnlStats = new Map<string, { sum: number; count: number }>()
 
   disabledSymbols = new Set<string>()
   disabledExchanges = new Set<string>()
@@ -231,6 +234,9 @@ export class PaperEngine {
     this.balancesMap.clear()
     this.trades = []
     this.transfers = []
+    this.cumulativeGrossPnl = 0
+    this.cumulativeTradeCount = 0
+    this.symbolPnlStats.clear()
     this.withdrawalFeesPaid.clear()
     this.feesPaidBreakdown.clear()
     this.feesPaidQuote.clear()
@@ -404,7 +410,10 @@ export class PaperEngine {
   }
 
   totalPnl(): number {
-    return roundMoney(this.trades.reduce((sum, t) => sum + t.pnl, 0))
+    if (this.cumulativeTradeCount === 0 && this.trades.length > 0) {
+      return roundMoney(this.trades.reduce((sum, t) => sum + t.pnl, 0))
+    }
+    return roundMoney(this.cumulativeGrossPnl)
   }
 
   rebalanceCostTotal(): number {
@@ -480,13 +489,19 @@ export class PaperEngine {
   }
 
   routeFeeCeilingBlock(symbol: string, buyEx: string, sellEx: string): string | null {
-    if (!this.feeCeilingEnabled || this.trades.length === 0) return null
-    const symTrades = this.trades.filter((t) => t.symbol === symbol)
-    if (symTrades.length === 0) return null
+    if (!this.feeCeilingEnabled) return null
+    const stats = this.symbolPnlStats.get(symbol)
+    let avgPnl: number
+    if (stats && stats.count > 0) {
+      avgPnl = stats.sum / stats.count
+    } else {
+      const symTrades = this.trades.filter((t) => t.symbol === symbol)
+      if (symTrades.length === 0) return null
+      avgPnl = symTrades.reduce((sum, t) => sum + t.pnl, 0) / symTrades.length
+    }
 
     const { base, quote } = parseSymbol(symbol)
     const band = Math.max(1, this.targetTrades - this.bufferTrades)
-    const avgPnl = symTrades.reduce((sum, t) => sum + t.pnl, 0) / symTrades.length
     if (avgPnl <= 0) {
       return `avg trade PnL for ${symbol} (${avgPnl.toFixed(4)}) <= 0`
     }
@@ -574,7 +589,64 @@ export class PaperEngine {
     sellTick: Tick,
     preloadedBooks?: { buyBook?: OrderBook; sellBook?: OrderBook },
   ): Promise<PaperFilledTrade | null> {
-    return this.mutex.runExclusive(async () => {
+    // Fast pre-flight checks outside the mutex to avoid unnecessary network I/O
+    if (!this.enabled) return null
+    if (this.stopReason() !== null) return null
+    if (!this.isSymbolEnabled(spread.symbol)) return null
+    if (
+      !this.isExchangeEnabled(spread.buy_exchange) ||
+      !this.isExchangeEnabled(spread.sell_exchange)
+    ) {
+      return null
+    }
+
+    const routeKey = `${spread.buy_exchange}:${spread.sell_exchange}:${spread.symbol}`
+    const preNowMs = Date.now()
+    if (preNowMs - (this.lastFired.get(routeKey) ?? 0) < this.cooldown * 1000) {
+      return null
+    }
+
+    // Fetch missing real order books OUTSIDE the mutex so remote I/O never stalls
+    // concurrent transfers, rebalances, or settings updates.
+    let buyBook: OrderBook | null = preloadedBooks?.buyBook ?? null
+    let sellBook: OrderBook | null = preloadedBooks?.sellBook ?? null
+    const buyConn = this.connectors[spread.buy_exchange]
+    const sellConn = this.connectors[spread.sell_exchange]
+    const liquidityDepth = this.liquidityDepth
+
+    if ((!buyBook && buyConn) || (!sellBook && sellConn)) {
+      try {
+        const [fetchedBuy, fetchedSell] = await Promise.all([
+          buyBook
+            ? Promise.resolve(buyBook)
+            : buyConn
+              ? buyConn.getOrderbook(spread.symbol, liquidityDepth)
+              : Promise.resolve(null),
+          sellBook
+            ? Promise.resolve(sellBook)
+            : sellConn
+              ? sellConn.getOrderbook(spread.symbol, liquidityDepth)
+              : Promise.resolve(null),
+        ])
+        buyBook = fetchedBuy
+        sellBook = fetchedSell
+      } catch (err) {
+        if (!(err instanceof VenueUnavailableError) && !isTransientNetworkError(err)) {
+          this.warnThrottled(
+            `book:${routeKey}`,
+            `Orderbook sizing aborted for ${routeKey}: ${err instanceof Error ? err.message : String(err)}`,
+          )
+        }
+        // Never fill blind on top-of-book ticks when live connectors fail to return L2 depth
+        return null
+      }
+      if ((buyConn && (!buyBook || buyBook.asks.length === 0)) ||
+          (sellConn && (!sellBook || sellBook.bids.length === 0))) {
+        return null
+      }
+    }
+
+    return this.mutex.runExclusive(() => {
       if (!this.enabled) return null
       if (this.stopReason() !== null) return null
       if (!this.isSymbolEnabled(spread.symbol)) return null
@@ -586,7 +658,6 @@ export class PaperEngine {
       }
 
       const nowMs = Date.now()
-      const routeKey = `${spread.buy_exchange}:${spread.sell_exchange}:${spread.symbol}`
       const prev = this.lastFired.get(routeKey) ?? 0
       if (nowMs - prev < this.cooldown * 1000) return null
 
@@ -612,54 +683,21 @@ export class PaperEngine {
       const sellFeeRate = this.settings.taker_fees[spread.sell_exchange] ?? 0.002
       const feeMult = this.settings.round_trip_spread ? 2 : 1
 
-      // Attempt real depth sizing using preloaded books first, falling back to connector fetches
-      let buyBook: OrderBook | null = preloadedBooks?.buyBook ?? null
-      let sellBook: OrderBook | null = preloadedBooks?.sellBook ?? null
-      const buyConn = this.connectors[spread.buy_exchange]
-      const sellConn = this.connectors[spread.sell_exchange]
-
-      if ((!buyBook && buyConn) || (!sellBook && sellConn)) {
-        try {
-          const [fetchedBuy, fetchedSell] = await Promise.all([
-            buyBook
-              ? Promise.resolve(buyBook)
-              : buyConn
-                ? buyConn.getOrderbook(spread.symbol, this.liquidityDepth)
-                : Promise.resolve(null),
-            sellBook
-              ? Promise.resolve(sellBook)
-              : sellConn
-                ? sellConn.getOrderbook(spread.symbol, this.liquidityDepth)
-                : Promise.resolve(null),
-          ])
-          buyBook = fetchedBuy
-          sellBook = fetchedSell
-        } catch (err) {
-          if (!(err instanceof VenueUnavailableError)) {
-            this.warnThrottled(
-              `book:${routeKey}`,
-              `Orderbook sizing fallback for ${routeKey}: ${err instanceof Error ? err.message : String(err)}`,
-            )
-          }
-        }
-      }
-
       let realizedNetBps = spread.net_bps
       if (buyBook && sellBook) {
         const sized = this.sizeFromBooks(buyBook, sellBook, buyFeeRate, sellFeeRate, targetQuote)
-        if (sized) {
-          spread.fillable_quote = roundMoney(sized.fillableQuote * quoteToUsdt)
-          if (sized.baseAmount <= 0 || sized.fillableQuote * quoteToUsdt < this.minTradeQuote) {
-            return null
-          }
-          amount = sized.baseAmount
-          buyPrice = sized.avgBuy
-          sellPrice = sized.avgSell
-          const realizedGross = sellPrice / buyPrice - 1
-          realizedNetBps = (realizedGross - feeMult * (buyFeeRate + sellFeeRate)) * 10000
-          if (realizedNetBps < this.thresholdBps + rebalBps) {
-            return null
-          }
+        if (!sized) return null
+        spread.fillable_quote = roundMoney(sized.fillableQuote * quoteToUsdt)
+        if (sized.baseAmount <= 0 || sized.fillableQuote * quoteToUsdt < this.minTradeQuote) {
+          return null
+        }
+        amount = sized.baseAmount
+        buyPrice = sized.avgBuy
+        sellPrice = sized.avgSell
+        const realizedGross = sellPrice / buyPrice - 1
+        realizedNetBps = (realizedGross - feeMult * (buyFeeRate + sellFeeRate)) * 10000
+        if (realizedNetBps < this.thresholdBps + rebalBps) {
+          return null
         }
       }
 
@@ -708,6 +746,16 @@ export class PaperEngine {
         net_bps: roundMoney(realizedNetBps),
         round_trip_cost: spread.round_trip_cost,
         ts: new Date(nowMs).toISOString(),
+      }
+
+      this.cumulativeGrossPnl = roundMoney(this.cumulativeGrossPnl + pnlUsdt)
+      this.cumulativeTradeCount += 1
+      const symPrev = this.symbolPnlStats.get(spread.symbol)
+      if (symPrev) {
+        symPrev.sum = roundMoney(symPrev.sum + pnlUsdt)
+        symPrev.count += 1
+      } else {
+        this.symbolPnlStats.set(spread.symbol, { sum: pnlUsdt, count: 1 })
       }
 
       this.trades.unshift(trade)

@@ -10,14 +10,14 @@ Polls public REST ticker and order-book feeds across **Kraken, Gate.io, SafeTrad
 
 | Exchange  | Pair format | Public REST endpoints used |
 |---|---|---|
-| Kraken    | `BTC/USDT` (maps `BTC` -> `XBT`, `DOGE` -> `XDG`) | `/0/public/Ticker`, `/0/public/Depth` |
-| Gate.io   | `BTC_USDT` | `/api/v4/spot/tickers`, `/api/v4/spot/order_book` |
+| Kraken    | `BTC/USDT` (resolves legacy `XBT`/`XXBT`/`XDG`/`ZUSD` keys) | `/0/public/Ticker` (batch), `/0/public/Depth` |
+| Gate.io   | `BTC_USDT` | `/api/v4/spot/tickers` (batch), `/api/v4/spot/order_book` |
 | SafeTrade | `btcusdt` | `/api/v2/peatio/public/markets/{market}/tickers`, `/depth` |
-| LBank     | `btc_usdt` | `/v2/ticker/24hr.do`, `/v2/depth.do` |
-| BigONE    | `BTC-USDT` | `/api/v3/asset_pairs/{pair}/ticker`, `/depth` |
-| Bybit     | `BTCUSDT` | `/v5/market/tickers`, `/v5/market/orderbook` |
+| LBank     | `btc_usdt` | `/v2/depth.do` |
+| BigONE    | `BTC-USDT` | `/api/v3/asset_pairs/tickers` (batch), `/depth` |
+| Bybit     | `BTCUSDT` | `/v5/market/tickers` (batch), `/v5/market/orderbook` |
 
-No API keys are required — all market data comes from public endpoints. Connectors cache missing/delisted pairs for 30 minutes (`MissingCache`) and temporarily back off for 5 minutes when an exchange returns Cloudflare or geo-restriction errors (for example, Bybit `403` responses in restricted regions or SafeTrade challenges).
+No API keys are required — all market data comes from public endpoints. Connectors cache missing/delisted pairs for 30 minutes (`MissingCache`), apply exponential cooldowns on transient timeouts/429/5xx errors, and temporarily back off for 5 minutes when an exchange returns Cloudflare or geo-restriction errors (for example, Bybit `403` responses in restricted regions or SafeTrade challenges).
 
 ## Project layout
 
@@ -37,11 +37,13 @@ frontend/
   index.html             # App entry HTML and metadata
   vite.config.ts         # Vite 8 config (host 0.0.0.0, port 3000, HMR disabled)
   src/
-    App.tsx              # Dashboard UI, tickers matrix, logs, paper sidebar, Settings drawer
+    App.tsx              # Dashboard root shell, state polling, and theme wiring
     App.css              # Responsive dark/light dashboard and table styles
     index.css            # Design tokens, typography, and theme variables
     theme.ts             # Dark/light theme persistence helper (localStorage key: arb.theme)
     types.ts             # Frontend API response types
+    components/          # Header, HeroStrip, TickersPanel, TradesPanel, OpportunitiesPanel, PaperSidebar, SettingsDrawer
+    utils/format.ts      # Number, bps, timestamp, and preset formatting helpers
 ```
 
 ## Quick start
@@ -75,6 +77,7 @@ Copy `.env.example` or export any of the optional overrides before starting:
 | `ARBITRAGE_PAPER_BASE_SEED_QUOTE` | `1000` | `USDT` equivalent of each watched base asset seeded per exchange |
 | `ARBITRAGE_PAPER_NOTIONAL_PCT` | `0.37` | Per-trade size as a fraction of starting capital (`0.37` = 37%) |
 | `ARBITRAGE_PAPER_REBALANCE_TARGET` | `3` | Target inventory reserve after a lazy rebalance (in trade multiples) |
+| `TRUST_PROXY` | *(unset)* | Express `trust proxy` setting (`true` or hop count like `1`) when deployed behind a reverse proxy |
 
 ## Dashboard overview
 
@@ -130,7 +133,7 @@ When transferring `asset` from exchange `A` to exchange `B`:
 1. Both exchanges' network tables are intersected on canonical network names (handling aliases such as `BSC` / `BEP20`, `TRC20` / `TRON`, `ERC20` / `ETH`, `SOL` / `SPL`, `ARBITRUM ONE`, etc.).
 2. Only networks with `wd: true` on `A` and `dep: true` on `B` are eligible.
 3. The cheapest eligible network is picked (with deterministic tie-breaking); if no route exists or the amount is below minimum / above available balance, the transfer is refused cleanly.
-4. The source pays the full `amount`, the destination receives `amount - fee`, and the fee is recorded in `withdrawal_fees_paid` and `withdrawal_fees_breakdown`.
+4. The source pays `amount + fee`, the destination receives the full `amount`, and the fee is recorded in `withdrawal_fees_paid` and `withdrawal_fees_breakdown`.
 
 ## Core paper-engine invariants
 
@@ -158,7 +161,7 @@ Configured in `server/config.ts` and editable live in the Settings drawer (`make
 ## Testing & linting
 
 ```bash
-npm test   # runs 12 unit & API integration tests (tsx --test server/engine.test.ts)
+npm test       # runs 18 unit & API integration tests (tsx --test server/engine.test.ts)
 npm run lint   # runs oxlint + tsc --noEmit on frontend and server
 ```
 
