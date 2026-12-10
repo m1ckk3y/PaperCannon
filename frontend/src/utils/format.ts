@@ -13,8 +13,8 @@ export function num(s: string): number {
 }
 
 export function fmt(n: number, digits = 4): string {
-  if (!Number.isFinite(n)) return '0'
-  if (n !== 0 && Math.abs(n) < 1e-4 && digits > 0) {
+  if (!Number.isFinite(n) || Math.abs(n) < 1e-12) return '0'
+  if (Math.abs(n) < 1e-4 && digits > 0) {
     return FMT_SMALL.format(n)
   }
   const f = digits <= 0 ? FMT0 : digits <= 2 ? FMT2 : digits <= 3 ? FMT3 : FMT4

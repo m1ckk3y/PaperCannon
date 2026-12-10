@@ -6,6 +6,8 @@ Cross-exchange crypto arbitrage paper-trading terminal built with **Node.js, Typ
 
 Streams public WebSocket and REST ticker & order-book feeds across **Kraken, Gate.io, SafeTrade, LBank, BigONE, and Bybit**, computes net spreads after trading fees, order-book slippage, and staleness penalties, and runs a persistent paper-trading engine with realistic cross-exchange inventory accounting, network-aware withdrawal fees, optional on-chain confirmation delays, execution-latency order-book re-checks, live analytics, offline replay backtesting, and SSRF-safe alerts.
 
+![PaperCannon Terminal — simulated paper trading](docs/screenshot.png)
+
 ## Exchanges
 
 | Exchange  | Pair format | Public market data feeds |
@@ -102,6 +104,8 @@ The UI streams updates via **Server-Sent Events (`GET /api/stream`)** (`live · 
   - **Balances:** per-exchange asset inventory with low-balance warnings and incoming `+in-flight` indicators when on-chain transfer delays are enabled.
   - **Withdrawal fees paid:** per-exchange and per-asset withdrawal fees converted to quote currency (automatically revaluing unpriced asset fees once quotes arrive).
   - **Rebalance moves:** manual cross-exchange transfer form, `in_flight` confirmation ETA tags, transfer history, and `CSV` / `JSON` export.
+
+![PaperCannon Analytics — equity curve, pair & route breakdown](docs/screenshot-analytics.png)
 
 ## Simulation realism, replay backtester & alerts
 
