@@ -1013,5 +1013,27 @@ test('CSV export neutralizes formula injection and SSE /api/stream delivers stat
   }
 })
 
+test('rebalanceAsset prevents floating-point floor ping-pong when transfer delays are disabled', async () => {
+  const settings = createDefaultSettings()
+  const off = await runReplayBacktest(BUILTIN_RECORDING, settings, {
+    threshold_bps: 20,
+    auto_rebalance: true,
+    transfer_delay_enabled: false,
+  })
+  const on = await runReplayBacktest(BUILTIN_RECORDING, settings, {
+    threshold_bps: 20,
+    auto_rebalance: true,
+    transfer_delay_enabled: true,
+  })
+
+  assert.ok(
+    off.trades_count >= on.trades_count,
+    `expected instant rebalance trades (${off.trades_count}) >= delayed (${on.trades_count})`,
+  )
+  assert.ok(off.transfers_count < 120, `expected no ping-pong loop, got ${off.transfers_count} transfers`)
+  assert.ok(off.net_pnl > 0, `expected positive net PnL without delays, got ${off.net_pnl}`)
+  assert.ok(on.net_pnl > 0, `expected positive net PnL with delays, got ${on.net_pnl}`)
+})
+
 
 

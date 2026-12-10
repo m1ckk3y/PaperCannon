@@ -38,7 +38,7 @@ server/
   symbols.ts             # Нормализация канонических пар и форматирование тикеров под биржи
   types.ts               # Общие TypeScript-интерфейсы бэкенда
   ws-feeds.ts            # Менеджер нативных WebSocket-клиентов и чистые парсеры для Kraken, Gate.io, Bybit
-  engine.test.ts         # 27 юнит- и HTTP API интеграционных тестов (node:test)
+  engine.test.ts         # 28 юнит- и HTTP API интеграционных тестов (node:test)
 frontend/
   index.html             # Точка входа HTML и метаданные
   vite.config.ts         # Конфигурация Vite 8 (host 0.0.0.0, port 3000, HMR отключён)
@@ -143,7 +143,7 @@ npm start
 ## Тесты и линтинг
 
 ```bash
-npm test       # 27 юнит- и API-тестов (tsx --test server/engine.test.ts)
+npm test       # 28 юнит- и API-тестов (tsx --test server/engine.test.ts)
 npm run lint   # oxlint + tsc --noEmit для фронтенда и сервера
 ```
 

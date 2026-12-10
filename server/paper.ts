@@ -1204,14 +1204,21 @@ export class PaperEngine {
     const target = this.targetTrades * unit
     if (target <= floor) return 0
 
+    // Guard against IEEE-754 rounding dropping a donor 1 ULP below `floor` and triggering
+    // an immediate back-and-forth ping-pong loop when transfer delays are disabled.
+    const floorEps = Math.max(1e-8, floor * 1e-6)
+    const donatedInPass = new Set<string>()
+    const receivedInPass = new Set<string>()
+
     let count = 0
     for (let step = 0; step < MAX_REBALANCE_STEPS; step++) {
       const depleted = venues
+        .filter((ex) => !donatedInPass.has(ex))
         .map((ex) => ({
           ex,
           bal: this.getBalance(ex, asset) + this.incomingInFlight(ex, asset),
         }))
-        .filter((x) => x.bal < floor)
+        .filter((x) => x.bal + floorEps < floor)
         .sort((a, b) => a.bal - b.bal)
 
       if (depleted.length === 0) break
@@ -1222,22 +1229,25 @@ export class PaperEngine {
         if (deficit <= 0) continue
 
         const donors = venues
-          .filter((ex) => ex !== dst.ex)
+          .filter((ex) => ex !== dst.ex && !receivedInPass.has(ex))
           .map((ex) => {
             const bal = this.getBalance(ex, asset)
             const surplus = bal - floor
             const route = this.findTransferRoute(asset, ex, dst.ex)
             return { ex, bal, surplus, route }
           })
-          .filter((d) => d.route !== null && d.surplus > (d.route?.fee ?? 0))
+          .filter((d) => d.route !== null && d.surplus > (d.route?.fee ?? 0) + floorEps)
           .sort((a, b) => (a.route!.fee - b.route!.fee) || (b.surplus - a.surplus))
 
         for (const donor of donors) {
           const route = donor.route!
-          const sendable = Math.min(deficit, donor.surplus - route.fee)
+          const rawSendable = Math.min(deficit, donor.surplus - route.fee)
+          const sendable = Math.floor(rawSendable * 1e10) / 1e10
           if (sendable <= 0 || (route.min > 0 && sendable < route.min)) continue
 
           if (this.transfer(asset, donor.ex, dst.ex, sendable, nowMs)) {
+            donatedInPass.add(donor.ex)
+            receivedInPass.add(dst.ex)
             count++
             anyMoved = true
             break

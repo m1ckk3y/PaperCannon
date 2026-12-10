@@ -38,7 +38,7 @@ server/
   symbols.ts             # Canonical pair normalization and exchange ticker formatting
   types.ts               # Shared backend TypeScript interfaces
   ws-feeds.ts            # Native Node WebSocket client manager & pure parsers for Kraken, Gate.io, Bybit
-  engine.test.ts         # 27 unit & HTTP API integration tests (node:test)
+  engine.test.ts         # 28 unit & HTTP API integration tests (node:test)
 frontend/
   index.html             # App entry HTML and metadata
   vite.config.ts         # Vite 8 config (host 0.0.0.0, port 3000, HMR disabled)
@@ -143,7 +143,7 @@ All endpoints are served from the same origin on port `3000`:
 ## Testing & linting
 
 ```bash
-npm test       # runs 27 unit & API integration tests (tsx --test server/engine.test.ts)
+npm test       # runs 28 unit & API integration tests (tsx --test server/engine.test.ts)
 npm run lint   # runs oxlint + tsc --noEmit on frontend and server
 ```
 
