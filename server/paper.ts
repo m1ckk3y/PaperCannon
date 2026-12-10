@@ -1,28 +1,36 @@
 import {
   DEFAULT_PAPER_NETWORKS,
   DEFAULT_WITHDRAWAL_FEES,
+  estimateNetworkConfirmSeconds,
   normalizeNetwork,
 } from './config.ts'
 import { isTransientNetworkError, VenueUnavailableError } from './exchanges.ts'
 import { AsyncMutex } from './mutex.ts'
 import { parseSymbol } from './symbols.ts'
 import type {
+  EquityPoint,
   ExchangeConnector,
   NetworkInfo,
   OrderBook,
+  PaperAnalytics,
   PaperFilledTrade,
+  PendingTransfer,
+  RouteAnalytics,
   RuntimeSettings,
   SpreadResult,
+  SymbolAnalytics,
   Tick,
   TransferRecord,
 } from './types.ts'
 
 const MAX_TRADES = 200
+const MAX_EQUITY_POINTS = 400
 const MAX_REBALANCE_STEPS = 32
 const MAX_SEED_FACTOR = 10
 const MAX_PRICE_SPREAD = 3
 const MAX_LAST_FIRED_ENTRIES = 256
 const WARN_THROTTLE_MS = 60_000
+const MAX_SIMULATED_LATENCY_MS = 2_000
 
 function roundTo(value: number, decimals: number): number {
   if (!Number.isFinite(value)) return 0
@@ -39,10 +47,57 @@ function roundAsset(value: number): number {
   return roundTo(value, 10)
 }
 
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
 export interface TransferRoute {
   network: string | null
   fee: number
   min: number
+}
+
+interface InternalSymbolStat {
+  trades: number
+  wins: number
+  gross_pnl: number
+  volume_quote: number
+  net_bps_sum: number
+}
+
+interface InternalRouteStat {
+  trades: number
+  wins: number
+  gross_pnl: number
+  net_bps_sum: number
+}
+
+export interface PaperSnapshot {
+  exchanges: string[]
+  balances: Record<string, Record<string, number>>
+  refPrices: Record<string, number>
+  listedVenues: Record<string, string[]>
+  disabledSymbols: string[]
+  disabledExchanges: string[]
+  withdrawalFeesPaid: Record<string, number>
+  feesPaidBreakdown: Record<string, number>
+  feesPaidQuote: Record<string, number>
+  unvaluedFeeUnits: Record<string, number>
+  trades: PaperFilledTrade[]
+  transfers: TransferRecord[]
+  pendingTransfers: PendingTransfer[]
+  nextTransferId: number
+  cumulativeGrossPnl: number
+  cumulativeTradeCount: number
+  winCount: number
+  totalNetBpsSum: number
+  totalVolumeQuote: number
+  peakNetPnl: number
+  maxDrawdown: number
+  latencyMissedFills: number
+  equityCurve: EquityPoint[]
+  symbolStats: Record<string, InternalSymbolStat>
+  routeStats: Record<string, InternalRouteStat>
 }
 
 export function medianNumber(values: number[]): number {
@@ -84,6 +139,9 @@ export class PaperEngine {
   liquidityDepth: number
   thresholdBps: number
   stopPnlLoss: number | null
+  transferDelayEnabled: boolean
+  transferDelayScale: number
+  simulateLatencyRecheck: boolean
 
   withdrawalFees: Record<string, Record<string, number>>
   private networks: Record<string, Record<string, Record<string, NetworkInfo>>>
@@ -98,9 +156,23 @@ export class PaperEngine {
   private nextTransferId = 1
   private thresholdRangeCache: [number, number] | null = null
   private lastWarnMs = new Map<string, number>()
+
+  // Cumulative analytics state (accurate even after trades[] rolls over MAX_TRADES)
   private cumulativeGrossPnl = 0
   private cumulativeTradeCount = 0
-  private symbolPnlStats = new Map<string, { sum: number; count: number }>()
+  private winCount = 0
+  private totalNetBpsSum = 0
+  private totalVolumeQuote = 0
+  private peakNetPnl = 0
+  private maxDrawdown = 0
+  private latencyMissedFills = 0
+  private equityCurve: EquityPoint[] = []
+  private symbolStats = new Map<string, InternalSymbolStat>()
+  private routeStats = new Map<string, InternalRouteStat>()
+
+  // Pending on-chain transfers & unpriced withdrawal fees waiting for USDT price
+  pendingTransfers: PendingTransfer[] = []
+  private unvaluedFeeUnits = new Map<string, number>()
 
   disabledSymbols = new Set<string>()
   disabledExchanges = new Set<string>()
@@ -129,6 +201,9 @@ export class PaperEngine {
     this.liquidityDepth = settings.paper_liquidity_depth
     this.thresholdBps = settings.net_bps_threshold
     this.stopPnlLoss = settings.paper_stop_pnl_loss
+    this.transferDelayEnabled = settings.transfer_delay_enabled
+    this.transferDelayScale = settings.transfer_delay_scale
+    this.simulateLatencyRecheck = settings.simulate_latency_recheck
 
     this.withdrawalFees = {}
     for (const [ex, assets] of Object.entries(DEFAULT_WITHDRAWAL_FEES)) {
@@ -145,6 +220,8 @@ export class PaperEngine {
         }
       }
     }
+
+    this.recordEquityPoint(Date.now())
   }
 
   private warnThrottled(key: string, message: string): void {
@@ -230,13 +307,108 @@ export class PaperEngine {
     return out
   }
 
-  reset(): void {
+  private incomingInFlight(exchange: string, asset: string): number {
+    const ex = exchange.toLowerCase()
+    const a = asset.toUpperCase()
+    let sum = 0
+    for (const p of this.pendingTransfers) {
+      if (p.to_exchange === ex && p.asset === a) {
+        sum += p.amount
+      }
+    }
+    return roundAsset(sum)
+  }
+
+  settleDueTransfers(nowMs = Date.now()): number {
+    if (this.pendingTransfers.length === 0) return 0
+    let settled = 0
+    const remaining: PendingTransfer[] = []
+    for (const p of this.pendingTransfers) {
+      if (p.arriveAtMs <= nowMs) {
+        this.setBalance(p.to_exchange, p.asset, this.getBalance(p.to_exchange, p.asset) + p.amount)
+        const rec = this.transfers.find((t) => t.id === p.id)
+        if (rec) {
+          rec.status = 'settled'
+          rec.eta_ts = null
+        }
+        settled += 1
+      } else {
+        remaining.push(p)
+      }
+    }
+    if (settled > 0) {
+      this.pendingTransfers = remaining
+    }
+    return settled
+  }
+
+  inFlightBalances(nowMs = Date.now()): Record<string, Record<string, number>> {
+    this.settleDueTransfers(nowMs)
+    const out: Record<string, Record<string, number>> = {}
+    for (const p of this.pendingTransfers) {
+      if (!out[p.to_exchange]) out[p.to_exchange] = {}
+      out[p.to_exchange][p.asset] = roundAsset((out[p.to_exchange][p.asset] ?? 0) + p.amount)
+    }
+    return out
+  }
+
+  private recordEquityPoint(nowMs: number): void {
+    const gross = this.totalPnl()
+    const net = this.netPnl()
+    if (net > this.peakNetPnl) {
+      this.peakNetPnl = net
+    }
+    const drawdown = roundMoney(Math.max(0, this.peakNetPnl - net))
+    if (drawdown > this.maxDrawdown) {
+      this.maxDrawdown = drawdown
+    }
+    this.equityCurve.push({
+      ts: new Date(nowMs).toISOString(),
+      gross_pnl: gross,
+      net_pnl: net,
+      drawdown,
+    })
+    if (this.equityCurve.length > MAX_EQUITY_POINTS) {
+      this.equityCurve.shift()
+    }
+  }
+
+  revalueUnpricedFees(nowMs = Date.now()): number {
+    if (this.unvaluedFeeUnits.size === 0) return 0
+    let revalued = 0
+    for (const [bdKey, units] of this.unvaluedFeeUnits) {
+      const [, asset] = bdKey.split(':')
+      const price = this.usdtPrice(asset)
+      if (price > 0 && units > 0) {
+        const feeUsdt = roundMoney(units * price)
+        this.feesPaidQuote.set(bdKey, roundMoney((this.feesPaidQuote.get(bdKey) ?? 0) + feeUsdt))
+        this.unvaluedFeeUnits.delete(bdKey)
+        revalued += 1
+      }
+    }
+    if (revalued > 0) {
+      this.recordEquityPoint(nowMs)
+    }
+    return revalued
+  }
+
+  reset(nowMs = Date.now()): void {
     this.balancesMap.clear()
     this.trades = []
     this.transfers = []
+    this.pendingTransfers = []
+    this.unvaluedFeeUnits.clear()
     this.cumulativeGrossPnl = 0
     this.cumulativeTradeCount = 0
-    this.symbolPnlStats.clear()
+    this.winCount = 0
+    this.totalNetBpsSum = 0
+    this.totalVolumeQuote = 0
+    this.peakNetPnl = 0
+    this.maxDrawdown = 0
+    this.latencyMissedFills = 0
+    this.equityCurve = []
+    this.symbolStats.clear()
+    this.routeStats.clear()
     this.withdrawalFeesPaid.clear()
     this.feesPaidBreakdown.clear()
     this.feesPaidQuote.clear()
@@ -245,6 +417,7 @@ export class PaperEngine {
     this.refPrices.clear()
     this.listedVenues.clear()
     this.invalidateThresholdCache()
+    this.recordEquityPoint(nowMs)
   }
 
   seed(exchanges: string[]): void {
@@ -262,6 +435,7 @@ export class PaperEngine {
     }
     const enabledVenues = venues.filter((v) => this.isExchangeEnabled(v))
     this.listedVenues.set(canon, new Set(enabledVenues))
+    this.revalueUnpricedFees()
     this.invalidateThresholdCache()
   }
 
@@ -309,6 +483,7 @@ export class PaperEngine {
       }
     }
 
+    this.revalueUnpricedFees()
     this.invalidateThresholdCache()
   }
 
@@ -365,6 +540,7 @@ export class PaperEngine {
         }
       }
     }
+    this.revalueUnpricedFees()
   }
 
   findTransferRoute(
@@ -426,6 +602,57 @@ export class PaperEngine {
 
   netPnl(): number {
     return roundMoney(this.totalPnl() - this.rebalanceCostTotal())
+  }
+
+  analytics(): PaperAnalytics {
+    const count = this.cumulativeTradeCount > 0 ? this.cumulativeTradeCount : this.trades.length
+    const wins =
+      this.cumulativeTradeCount > 0
+        ? this.winCount
+        : this.trades.filter((t) => t.pnl > 0).length
+    const avgBps =
+      count > 0
+        ? roundMoney(
+            (this.cumulativeTradeCount > 0
+              ? this.totalNetBpsSum
+              : this.trades.reduce((s, t) => s + t.net_bps, 0)) / count,
+          )
+        : 0
+
+    const bySymbol: SymbolAnalytics[] = [...this.symbolStats.entries()]
+      .map(([symbol, st]) => ({
+        symbol,
+        trades: st.trades,
+        wins: st.wins,
+        gross_pnl: roundMoney(st.gross_pnl),
+        volume_quote: roundMoney(st.volume_quote),
+        avg_net_bps: st.trades > 0 ? roundMoney(st.net_bps_sum / st.trades) : 0,
+      }))
+      .sort((a, b) => b.gross_pnl - a.gross_pnl)
+
+    const byRoute: RouteAnalytics[] = [...this.routeStats.entries()]
+      .map(([route, st]) => ({
+        route,
+        trades: st.trades,
+        wins: st.wins,
+        gross_pnl: roundMoney(st.gross_pnl),
+        avg_net_bps: st.trades > 0 ? roundMoney(st.net_bps_sum / st.trades) : 0,
+      }))
+      .sort((a, b) => b.gross_pnl - a.gross_pnl)
+
+    return {
+      trade_count: count,
+      win_count: wins,
+      win_rate: count > 0 ? roundTo((wins / count) * 100, 2) : 0,
+      avg_net_bps: avgBps,
+      total_volume_quote: roundMoney(this.totalVolumeQuote),
+      max_drawdown: roundMoney(this.maxDrawdown),
+      latency_missed_fills: this.latencyMissedFills,
+      in_flight_count: this.pendingTransfers.length,
+      equity_curve: [...this.equityCurve],
+      by_symbol: bySymbol,
+      by_route: byRoute,
+    }
   }
 
   stopReason(): string | null {
@@ -490,10 +717,10 @@ export class PaperEngine {
 
   routeFeeCeilingBlock(symbol: string, buyEx: string, sellEx: string): string | null {
     if (!this.feeCeilingEnabled) return null
-    const stats = this.symbolPnlStats.get(symbol)
+    const stats = this.symbolStats.get(symbol)
     let avgPnl: number
-    if (stats && stats.count > 0) {
-      avgPnl = stats.sum / stats.count
+    if (stats && stats.trades > 0) {
+      avgPnl = stats.gross_pnl / stats.trades
     } else {
       const symTrades = this.trades.filter((t) => t.symbol === symbol)
       if (symTrades.length === 0) return null
@@ -588,6 +815,7 @@ export class PaperEngine {
     buyTick: Tick,
     sellTick: Tick,
     preloadedBooks?: { buyBook?: OrderBook; sellBook?: OrderBook },
+    nowMsOverride?: number,
   ): Promise<PaperFilledTrade | null> {
     // Fast pre-flight checks outside the mutex to avoid unnecessary network I/O
     if (!this.enabled) return null
@@ -601,7 +829,7 @@ export class PaperEngine {
     }
 
     const routeKey = `${spread.buy_exchange}:${spread.sell_exchange}:${spread.symbol}`
-    const preNowMs = Date.now()
+    const preNowMs = nowMsOverride ?? Date.now()
     if (preNowMs - (this.lastFired.get(routeKey) ?? 0) < this.cooldown * 1000) {
       return null
     }
@@ -613,6 +841,18 @@ export class PaperEngine {
     const buyConn = this.connectors[spread.buy_exchange]
     const sellConn = this.connectors[spread.sell_exchange]
     const liquidityDepth = this.liquidityDepth
+
+    const doLatencyRecheck =
+      this.simulateLatencyRecheck &&
+      this.settings.execution_latency_ms > 0 &&
+      Boolean(buyConn || sellConn)
+
+    if (doLatencyRecheck) {
+      const waitMs = Math.min(MAX_SIMULATED_LATENCY_MS, Math.max(1, this.settings.execution_latency_ms))
+      await sleepMs(waitMs)
+      buyBook = null
+      sellBook = null
+    }
 
     if ((!buyBook && buyConn) || (!sellBook && sellConn)) {
       try {
@@ -631,6 +871,9 @@ export class PaperEngine {
         buyBook = fetchedBuy
         sellBook = fetchedSell
       } catch (err) {
+        if (doLatencyRecheck) {
+          this.latencyMissedFills += 1
+        }
         if (!(err instanceof VenueUnavailableError) && !isTransientNetworkError(err)) {
           this.warnThrottled(
             `book:${routeKey}`,
@@ -642,11 +885,17 @@ export class PaperEngine {
       }
       if ((buyConn && (!buyBook || buyBook.asks.length === 0)) ||
           (sellConn && (!sellBook || sellBook.bids.length === 0))) {
+        if (doLatencyRecheck) {
+          this.latencyMissedFills += 1
+        }
         return null
       }
     }
 
     return this.mutex.runExclusive(() => {
+      const nowMs = nowMsOverride ?? Date.now()
+      this.settleDueTransfers(nowMs)
+
       if (!this.enabled) return null
       if (this.stopReason() !== null) return null
       if (!this.isSymbolEnabled(spread.symbol)) return null
@@ -657,7 +906,6 @@ export class PaperEngine {
         return null
       }
 
-      const nowMs = Date.now()
       const prev = this.lastFired.get(routeKey) ?? 0
       if (nowMs - prev < this.cooldown * 1000) return null
 
@@ -686,9 +934,13 @@ export class PaperEngine {
       let realizedNetBps = spread.net_bps
       if (buyBook && sellBook) {
         const sized = this.sizeFromBooks(buyBook, sellBook, buyFeeRate, sellFeeRate, targetQuote)
-        if (!sized) return null
+        if (!sized) {
+          if (doLatencyRecheck) this.latencyMissedFills += 1
+          return null
+        }
         spread.fillable_quote = roundMoney(sized.fillableQuote * quoteToUsdt)
         if (sized.baseAmount <= 0 || sized.fillableQuote * quoteToUsdt < this.minTradeQuote) {
+          if (doLatencyRecheck) this.latencyMissedFills += 1
           return null
         }
         amount = sized.baseAmount
@@ -697,6 +949,7 @@ export class PaperEngine {
         const realizedGross = sellPrice / buyPrice - 1
         realizedNetBps = (realizedGross - feeMult * (buyFeeRate + sellFeeRate)) * 10000
         if (realizedNetBps < this.thresholdBps + rebalBps) {
+          if (doLatencyRecheck) this.latencyMissedFills += 1
           return null
         }
       }
@@ -750,12 +1003,41 @@ export class PaperEngine {
 
       this.cumulativeGrossPnl = roundMoney(this.cumulativeGrossPnl + pnlUsdt)
       this.cumulativeTradeCount += 1
-      const symPrev = this.symbolPnlStats.get(spread.symbol)
+      if (pnlUsdt > 0) this.winCount += 1
+      this.totalNetBpsSum = roundMoney(this.totalNetBpsSum + realizedNetBps)
+      this.totalVolumeQuote = roundMoney(this.totalVolumeQuote + execQuoteUsdt)
+
+      const symPrev = this.symbolStats.get(spread.symbol)
       if (symPrev) {
-        symPrev.sum = roundMoney(symPrev.sum + pnlUsdt)
-        symPrev.count += 1
+        symPrev.trades += 1
+        if (pnlUsdt > 0) symPrev.wins += 1
+        symPrev.gross_pnl = roundMoney(symPrev.gross_pnl + pnlUsdt)
+        symPrev.volume_quote = roundMoney(symPrev.volume_quote + execQuoteUsdt)
+        symPrev.net_bps_sum = roundMoney(symPrev.net_bps_sum + realizedNetBps)
       } else {
-        this.symbolPnlStats.set(spread.symbol, { sum: pnlUsdt, count: 1 })
+        this.symbolStats.set(spread.symbol, {
+          trades: 1,
+          wins: pnlUsdt > 0 ? 1 : 0,
+          gross_pnl: pnlUsdt,
+          volume_quote: roundMoney(execQuoteUsdt),
+          net_bps_sum: roundMoney(realizedNetBps),
+        })
+      }
+
+      const routeLabel = `${spread.buy_exchange}->${spread.sell_exchange}`
+      const routePrev = this.routeStats.get(routeLabel)
+      if (routePrev) {
+        routePrev.trades += 1
+        if (pnlUsdt > 0) routePrev.wins += 1
+        routePrev.gross_pnl = roundMoney(routePrev.gross_pnl + pnlUsdt)
+        routePrev.net_bps_sum = roundMoney(routePrev.net_bps_sum + realizedNetBps)
+      } else {
+        this.routeStats.set(routeLabel, {
+          trades: 1,
+          wins: pnlUsdt > 0 ? 1 : 0,
+          gross_pnl: pnlUsdt,
+          net_bps_sum: roundMoney(realizedNetBps),
+        })
       }
 
       this.trades.unshift(trade)
@@ -766,9 +1048,10 @@ export class PaperEngine {
       this.pruneLastFired(nowMs)
 
       if (this.autoRebalance) {
-        this.rebalanceAll()
+        this.rebalanceAll(nowMs)
       }
 
+      this.recordEquityPoint(nowMs)
       return trade
     })
   }
@@ -778,9 +1061,10 @@ export class PaperEngine {
     fromExchange: string,
     toExchange: string,
     amount: number,
+    nowMs = Date.now(),
   ): Promise<boolean> {
     return this.mutex.runExclusive(() =>
-      this.transfer(asset, fromExchange, toExchange, amount),
+      this.transfer(asset, fromExchange, toExchange, amount, nowMs),
     )
   }
 
@@ -789,7 +1073,9 @@ export class PaperEngine {
     fromExchange: string,
     toExchange: string,
     amount: number,
+    nowMs = Date.now(),
   ): boolean {
+    this.settleDueTransfers(nowMs)
     const assetU = asset.trim().toUpperCase()
     const fromEx = fromExchange.trim().toLowerCase()
     const toEx = toExchange.trim().toLowerCase()
@@ -804,8 +1090,37 @@ export class PaperEngine {
     const needed = amount + route.fee
     if (sourceBal + 1e-12 < needed) return false
 
+    const id = this.nextTransferId++
+    const cleanAmount = roundAsset(amount)
     this.setBalance(fromEx, assetU, Math.max(0, sourceBal - needed))
-    this.setBalance(toEx, assetU, this.getBalance(toEx, assetU) + amount)
+
+    let status: 'settled' | 'in_flight' = 'settled'
+    let etaTs: string | null = null
+    let confirmSec = 0
+
+    if (this.transferDelayEnabled) {
+      const scale = Number.isFinite(this.transferDelayScale) && this.transferDelayScale > 0
+        ? this.transferDelayScale
+        : 1
+      confirmSec = Math.max(1, Math.round(estimateNetworkConfirmSeconds(route.network) * scale))
+      const arriveAtMs = nowMs + confirmSec * 1000
+      status = 'in_flight'
+      etaTs = new Date(arriveAtMs).toISOString()
+      this.pendingTransfers.push({
+        id,
+        asset: assetU,
+        from_exchange: fromEx,
+        to_exchange: toEx,
+        amount: cleanAmount,
+        fee: route.fee,
+        network: route.network,
+        startedMs: nowMs,
+        arriveAtMs,
+        confirmSec,
+      })
+    } else {
+      this.setBalance(toEx, assetU, this.getBalance(toEx, assetU) + cleanAmount)
+    }
 
     const prevPaid = this.withdrawalFeesPaid.get(assetU) ?? 0
     this.withdrawalFeesPaid.set(assetU, roundAsset(prevPaid + route.fee))
@@ -816,38 +1131,55 @@ export class PaperEngine {
       roundAsset((this.feesPaidBreakdown.get(bdKey) ?? 0) + route.fee),
     )
 
-    const assetPriceUsdt = this.usdtPrice(assetU) || (assetU === 'USDT' ? 1 : 0)
-    const feeUsdt = roundMoney(route.fee * assetPriceUsdt)
-    this.feesPaidQuote.set(
-      bdKey,
-      roundMoney((this.feesPaidQuote.get(bdKey) ?? 0) + feeUsdt),
-    )
+    const assetPriceUsdt = this.usdtPrice(assetU)
+    if (assetPriceUsdt > 0) {
+      const feeUsdt = roundMoney(route.fee * assetPriceUsdt)
+      this.feesPaidQuote.set(
+        bdKey,
+        roundMoney((this.feesPaidQuote.get(bdKey) ?? 0) + feeUsdt),
+      )
+    } else if (route.fee > 0) {
+      // Price not loaded yet — queue units so they are priced in USDT once ticks arrive
+      this.unvaluedFeeUnits.set(
+        bdKey,
+        roundAsset((this.unvaluedFeeUnits.get(bdKey) ?? 0) + route.fee),
+      )
+      if (!this.feesPaidQuote.has(bdKey)) {
+        this.feesPaidQuote.set(bdKey, 0)
+      }
+    }
 
     this.transfers.unshift({
-      id: this.nextTransferId++,
+      id,
       asset: assetU,
       from_exchange: fromEx,
       to_exchange: toEx,
-      amount: roundAsset(amount),
+      amount: cleanAmount,
       fee: route.fee,
       network: route.network,
+      status,
+      ts: new Date(nowMs).toISOString(),
+      eta_ts: etaTs,
+      confirm_sec: confirmSec,
     })
     if (this.transfers.length > MAX_TRADES) this.transfers.pop()
 
+    this.recordEquityPoint(nowMs)
     return true
   }
 
-  async rebalanceAllLocked(): Promise<number> {
-    return this.mutex.runExclusive(() => this.rebalanceAll())
+  async rebalanceAllLocked(nowMs = Date.now()): Promise<number> {
+    return this.mutex.runExclusive(() => this.rebalanceAll(nowMs))
   }
 
-  rebalanceAll(): number {
+  rebalanceAll(nowMs = Date.now()): number {
+    this.settleDueTransfers(nowMs)
     if (this.stopReason() !== null) return 0
     let moved = 0
 
     // Rebalance USDT across enabled exchanges
     const enabledExchanges = this.exchanges.filter((e) => this.isExchangeEnabled(e))
-    moved += this.rebalanceAsset('USDT', enabledExchanges, this.notional)
+    moved += this.rebalanceAsset('USDT', enabledExchanges, this.notional, nowMs)
 
     // Rebalance each seeded base asset across its listing venues
     const seenAssets = new Set<string>(['USDT'])
@@ -860,13 +1192,13 @@ export class PaperEngine {
       if (price <= 0) continue
       const unit = this.notional / price
       const venues = [...venuesSet].filter((v) => this.isExchangeEnabled(v))
-      moved += this.rebalanceAsset(base, venues, unit)
+      moved += this.rebalanceAsset(base, venues, unit, nowMs)
     }
 
     return moved
   }
 
-  private rebalanceAsset(asset: string, venues: string[], unit: number): number {
+  private rebalanceAsset(asset: string, venues: string[], unit: number, nowMs: number): number {
     if (venues.length < 2 || unit <= 0) return 0
     const floor = this.bufferTrades * unit
     const target = this.targetTrades * unit
@@ -875,7 +1207,10 @@ export class PaperEngine {
     let count = 0
     for (let step = 0; step < MAX_REBALANCE_STEPS; step++) {
       const depleted = venues
-        .map((ex) => ({ ex, bal: this.getBalance(ex, asset) }))
+        .map((ex) => ({
+          ex,
+          bal: this.getBalance(ex, asset) + this.incomingInFlight(ex, asset),
+        }))
         .filter((x) => x.bal < floor)
         .sort((a, b) => a.bal - b.bal)
 
@@ -902,7 +1237,7 @@ export class PaperEngine {
           const sendable = Math.min(deficit, donor.surplus - route.fee)
           if (sendable <= 0 || (route.min > 0 && sendable < route.min)) continue
 
-          if (this.transfer(asset, donor.ex, dst.ex, sendable)) {
+          if (this.transfer(asset, donor.ex, dst.ex, sendable, nowMs)) {
             count++
             anyMoved = true
             break
@@ -924,7 +1259,7 @@ export class PaperEngine {
       const price = this.usdtPrice(asset)
       // Skip assets whose USDT value is currently unknown instead of comparing raw coin units to USDT
       if (price <= 0) continue
-      const valUsdt = amount * price
+      const valUsdt = (amount + this.incomingInFlight(ex, asset)) * price
       if (valUsdt < quoteFloor) {
         if (!flags[ex]) flags[ex] = []
         flags[ex].push(asset)
@@ -979,5 +1314,92 @@ export class PaperEngine {
       by_exchange: stringify(byExchange),
       grand: String(grand),
     }
+  }
+
+  exportSnapshot(): PaperSnapshot {
+    const mapToObj = <T>(m: Map<string, T>): Record<string, T> => {
+      const out: Record<string, T> = {}
+      for (const [k, v] of m.entries()) out[k] = v
+      return out
+    }
+    const listedVenues: Record<string, string[]> = {}
+    for (const [sym, set] of this.listedVenues.entries()) {
+      listedVenues[sym] = [...set]
+    }
+    return {
+      exchanges: [...this.exchanges],
+      balances: this.balances(),
+      refPrices: mapToObj(this.refPrices),
+      listedVenues,
+      disabledSymbols: [...this.disabledSymbols],
+      disabledExchanges: [...this.disabledExchanges],
+      withdrawalFeesPaid: mapToObj(this.withdrawalFeesPaid),
+      feesPaidBreakdown: mapToObj(this.feesPaidBreakdown),
+      feesPaidQuote: mapToObj(this.feesPaidQuote),
+      unvaluedFeeUnits: mapToObj(this.unvaluedFeeUnits),
+      trades: [...this.trades],
+      transfers: [...this.transfers],
+      pendingTransfers: [...this.pendingTransfers],
+      nextTransferId: this.nextTransferId,
+      cumulativeGrossPnl: this.cumulativeGrossPnl,
+      cumulativeTradeCount: this.cumulativeTradeCount,
+      winCount: this.winCount,
+      totalNetBpsSum: this.totalNetBpsSum,
+      totalVolumeQuote: this.totalVolumeQuote,
+      peakNetPnl: this.peakNetPnl,
+      maxDrawdown: this.maxDrawdown,
+      latencyMissedFills: this.latencyMissedFills,
+      equityCurve: [...this.equityCurve],
+      symbolStats: mapToObj(this.symbolStats),
+      routeStats: mapToObj(this.routeStats),
+    }
+  }
+
+  importSnapshot(snap: PaperSnapshot): void {
+    this.exchanges = Array.isArray(snap.exchanges) ? [...snap.exchanges] : []
+    this.balancesMap.clear()
+    for (const [ex, assets] of Object.entries(snap.balances ?? {})) {
+      for (const [asset, amt] of Object.entries(assets ?? {})) {
+        if (typeof amt === 'number' && Number.isFinite(amt)) {
+          this.setBalance(ex, asset, amt)
+        }
+      }
+    }
+    this.refPrices = new Map(
+      Object.entries(snap.refPrices ?? {}).filter(([, v]) => typeof v === 'number' && v > 0),
+    )
+    this.listedVenues = new Map(
+      Object.entries(snap.listedVenues ?? {}).map(([sym, arr]) => [sym, new Set(arr)]),
+    )
+    this.disabledSymbols = new Set(snap.disabledSymbols ?? [])
+    this.disabledExchanges = new Set(snap.disabledExchanges ?? [])
+    this.withdrawalFeesPaid = new Map(Object.entries(snap.withdrawalFeesPaid ?? {}))
+    this.feesPaidBreakdown = new Map(Object.entries(snap.feesPaidBreakdown ?? {}))
+    this.feesPaidQuote = new Map(Object.entries(snap.feesPaidQuote ?? {}))
+    this.unvaluedFeeUnits = new Map(Object.entries(snap.unvaluedFeeUnits ?? {}))
+    this.trades = Array.isArray(snap.trades) ? snap.trades.slice(0, MAX_TRADES) : []
+    this.transfers = Array.isArray(snap.transfers) ? snap.transfers.slice(0, MAX_TRADES) : []
+    this.pendingTransfers = Array.isArray(snap.pendingTransfers) ? [...snap.pendingTransfers] : []
+    this.nextTransferId = typeof snap.nextTransferId === 'number' && snap.nextTransferId > 0
+      ? snap.nextTransferId
+      : 1
+    this.cumulativeGrossPnl = Number.isFinite(snap.cumulativeGrossPnl) ? snap.cumulativeGrossPnl : 0
+    this.cumulativeTradeCount = Number.isFinite(snap.cumulativeTradeCount) ? snap.cumulativeTradeCount : 0
+    this.winCount = Number.isFinite(snap.winCount) ? snap.winCount : 0
+    this.totalNetBpsSum = Number.isFinite(snap.totalNetBpsSum) ? snap.totalNetBpsSum : 0
+    this.totalVolumeQuote = Number.isFinite(snap.totalVolumeQuote) ? snap.totalVolumeQuote : 0
+    this.peakNetPnl = Number.isFinite(snap.peakNetPnl) ? snap.peakNetPnl : 0
+    this.maxDrawdown = Number.isFinite(snap.maxDrawdown) ? snap.maxDrawdown : 0
+    this.latencyMissedFills = Number.isFinite(snap.latencyMissedFills) ? snap.latencyMissedFills : 0
+    this.equityCurve = Array.isArray(snap.equityCurve) && snap.equityCurve.length > 0
+      ? snap.equityCurve.slice(-MAX_EQUITY_POINTS)
+      : []
+    if (this.equityCurve.length === 0) {
+      this.recordEquityPoint(Date.now())
+    }
+    this.symbolStats = new Map(Object.entries(snap.symbolStats ?? {}))
+    this.routeStats = new Map(Object.entries(snap.routeStats ?? {}))
+    this.settleDueTransfers()
+    this.invalidateThresholdCache()
   }
 }

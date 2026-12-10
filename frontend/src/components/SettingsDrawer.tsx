@@ -33,10 +33,19 @@ interface SettingsFormState {
   pollInterval: string
   staleAfter: string
   maxFeeToMargin: string
+  executionLatencyMs: string
+  transferDelayScale: string
+  alertMinBps: string
+  alertWebhookUrl: string
+  alertWebhookTouched: boolean
   makerFees: Record<string, string>
   takerFees: Record<string, string>
   autoRebalance: boolean | null
   feeCeiling: boolean | null
+  simulateLatencyRecheck: boolean | null
+  transferDelayEnabled: boolean | null
+  alertSound: boolean | null
+  alertOnHalt: boolean | null
 }
 
 const EMPTY_FORM: SettingsFormState = {
@@ -57,17 +66,49 @@ const EMPTY_FORM: SettingsFormState = {
   pollInterval: '',
   staleAfter: '',
   maxFeeToMargin: '',
+  executionLatencyMs: '',
+  transferDelayScale: '',
+  alertMinBps: '',
+  alertWebhookUrl: '',
+  alertWebhookTouched: false,
   makerFees: {},
   takerFees: {},
   autoRebalance: null,
   feeCeiling: null,
+  simulateLatencyRecheck: null,
+  transferDelayEnabled: null,
+  alertSound: null,
+  alertOnHalt: null,
 }
 
+type StringFormField = Exclude<
+  keyof SettingsFormState,
+  | 'makerFees'
+  | 'takerFees'
+  | 'notionalPctCleared'
+  | 'alertWebhookTouched'
+  | 'autoRebalance'
+  | 'feeCeiling'
+  | 'simulateLatencyRecheck'
+  | 'transferDelayEnabled'
+  | 'alertSound'
+  | 'alertOnHalt'
+>
+
+type BoolFormField =
+  | 'autoRebalance'
+  | 'feeCeiling'
+  | 'simulateLatencyRecheck'
+  | 'transferDelayEnabled'
+  | 'alertSound'
+  | 'alertOnHalt'
+
 type FormAction =
-  | { type: 'set'; field: Exclude<keyof SettingsFormState, 'makerFees' | 'takerFees' | 'notionalPctCleared' | 'autoRebalance' | 'feeCeiling'>; value: string }
+  | { type: 'set'; field: StringFormField; value: string }
   | { type: 'setNotional'; value: string }
+  | { type: 'setWebhook'; value: string }
   | { type: 'setFee'; side: 'makerFees' | 'takerFees'; exchange: string; value: string }
-  | { type: 'setBool'; field: 'autoRebalance' | 'feeCeiling'; value: boolean }
+  | { type: 'setBool'; field: BoolFormField; value: boolean }
   | { type: 'replace'; next: SettingsFormState }
   | { type: 'clear' }
 
@@ -80,6 +121,12 @@ function formReducer(state: SettingsFormState, action: FormAction): SettingsForm
         ...state,
         notional: action.value,
         notionalPctCleared: action.value.trim() === '',
+      }
+    case 'setWebhook':
+      return {
+        ...state,
+        alertWebhookUrl: action.value,
+        alertWebhookTouched: true,
       }
     case 'setFee':
       return {
@@ -116,8 +163,17 @@ function buildLiveForm(state: ArbState | null): SettingsFormState {
     pollInterval: String(p.poll_interval),
     staleAfter: String(p.stale_after),
     maxFeeToMargin: p.max_fee_to_margin ?? '',
+    executionLatencyMs: String(p.execution_latency_ms ?? 0),
+    transferDelayScale: p.transfer_delay_scale ?? '1',
+    alertMinBps: state?.alerts?.min_bps ?? '',
+    alertWebhookUrl: '',
+    alertWebhookTouched: false,
     autoRebalance: p.auto_rebalance,
     feeCeiling: p.fee_ceiling_enabled,
+    simulateLatencyRecheck: p.simulate_latency_recheck ?? false,
+    transferDelayEnabled: p.transfer_delay_enabled ?? false,
+    alertSound: state?.alerts?.sound_enabled ?? false,
+    alertOnHalt: state?.alerts?.alert_on_halt ?? true,
     makerFees: mergeFees({}, p.maker_fees),
     takerFees: mergeFees({}, p.taker_fees),
   }
@@ -147,10 +203,16 @@ function buildPresetForm(
   if (s.poll_interval) next.pollInterval = s.poll_interval
   if (s.stale_after) next.staleAfter = s.stale_after
   if (s.max_fee_to_margin) next.maxFeeToMargin = s.max_fee_to_margin
+  if (s.execution_latency_ms) next.executionLatencyMs = s.execution_latency_ms
+  if (s.transfer_delay_scale) next.transferDelayScale = s.transfer_delay_scale
   const autoRebal = parseBool(s.auto_rebalance)
   const feeCeil = parseBool(s.fee_ceiling_enabled)
+  const simLat = parseBool(s.simulate_latency_recheck)
+  const trDelay = parseBool(s.transfer_delay_enabled)
   if (autoRebal !== null) next.autoRebalance = autoRebal
   if (feeCeil !== null) next.feeCeiling = feeCeil
+  if (simLat !== null) next.simulateLatencyRecheck = simLat
+  if (trDelay !== null) next.transferDelayEnabled = trDelay
   next.makerFees = overrideFees(next.makerFees, s.maker_fees)
   next.takerFees = overrideFees(next.takerFees, s.taker_fees)
   return next
@@ -241,6 +303,10 @@ function SettingsDrawerImpl({
     if (form.bookDepth.trim()) payload.orderbook_depth = Number(form.bookDepth)
     if (form.pollInterval.trim()) payload.poll_interval = Number(form.pollInterval)
     if (form.staleAfter.trim()) payload.stale_after = Number(form.staleAfter)
+    if (form.executionLatencyMs.trim()) payload.execution_latency_ms = Number(form.executionLatencyMs)
+    if (form.transferDelayScale.trim()) payload.transfer_delay_scale = Number(form.transferDelayScale)
+    if (form.alertMinBps.trim()) payload.alert_min_bps = Number(form.alertMinBps)
+    if (form.alertWebhookTouched) payload.alert_webhook_url = form.alertWebhookUrl.trim()
     const maker: Record<string, string> = {}
     for (const [ex, v] of Object.entries(form.makerFees)) if (v.trim()) maker[ex] = v
     if (Object.keys(maker).length) payload.maker_fees = maker
@@ -249,6 +315,14 @@ function SettingsDrawerImpl({
     if (Object.keys(taker).length) payload.taker_fees = taker
     if (form.autoRebalance !== null) payload.auto_rebalance = form.autoRebalance
     if (form.feeCeiling !== null) payload.fee_ceiling_enabled = form.feeCeiling
+    if (form.simulateLatencyRecheck !== null) {
+      payload.simulate_latency_recheck = form.simulateLatencyRecheck
+    }
+    if (form.transferDelayEnabled !== null) {
+      payload.transfer_delay_enabled = form.transferDelayEnabled
+    }
+    if (form.alertSound !== null) payload.alert_sound = form.alertSound
+    if (form.alertOnHalt !== null) payload.alert_on_halt = form.alertOnHalt
     return payload
   }, [form])
 
@@ -262,7 +336,14 @@ function SettingsDrawerImpl({
 
   function buildPresetPayload(): Record<string, string> {
     const out: Record<string, string> = {}
+    const nonPresetKeys = new Set([
+      'alert_min_bps',
+      'alert_sound',
+      'alert_on_halt',
+      'alert_webhook_url',
+    ])
     for (const [k, v] of Object.entries(pendingPayload)) {
+      if (nonPresetKeys.has(k)) continue
       if (typeof v === 'number' && !Number.isFinite(v)) {
         throw new Error(`invalid number: ${k}`)
       }
@@ -424,13 +505,7 @@ function SettingsDrawerImpl({
     }
   }
 
-  const updateField = (
-    field: Exclude<
-      keyof SettingsFormState,
-      'makerFees' | 'takerFees' | 'notionalPctCleared' | 'autoRebalance' | 'feeCeiling'
-    >,
-    value: string,
-  ) => {
+  const updateField = (field: StringFormField, value: string) => {
     dispatch({ type: 'set', field, value })
     setPresetDirty(true)
   }
@@ -805,6 +880,145 @@ function SettingsDrawerImpl({
                 </label>
               </div>
 
+              <div className="settings-group">
+                <div className="settings-group__title">Simulation realism</div>
+                <label className="paper-setting">
+                  <span className="paper-setting__name">Execution latency (ms)</span>
+                  <input
+                    className="paper-setting__field mono"
+                    type="text"
+                    placeholder={String(state?.paper.execution_latency_ms ?? 0)}
+                    value={form.executionLatencyMs}
+                    onChange={(e) => updateField('executionLatencyMs', e.target.value)}
+                    inputMode="numeric"
+                  />
+                </label>
+                <label className="paper-toggle">
+                  <input
+                    type="checkbox"
+                    checked={
+                      form.simulateLatencyRecheck ??
+                      (state?.paper.simulate_latency_recheck ?? false)
+                    }
+                    onChange={(e) => {
+                      dispatch({
+                        type: 'setBool',
+                        field: 'simulateLatencyRecheck',
+                        value: e.target.checked,
+                      })
+                      setPresetDirty(true)
+                    }}
+                  />
+                  <span>Re-check orderbook after latency (track missed fills)</span>
+                </label>
+                <label className="paper-toggle">
+                  <input
+                    type="checkbox"
+                    checked={
+                      form.transferDelayEnabled ?? (state?.paper.transfer_delay_enabled ?? false)
+                    }
+                    onChange={(e) => {
+                      dispatch({
+                        type: 'setBool',
+                        field: 'transferDelayEnabled',
+                        value: e.target.checked,
+                      })
+                      setPresetDirty(true)
+                    }}
+                  />
+                  <span>On-chain transfer confirmation delays</span>
+                </label>
+                <label className="paper-setting">
+                  <span className="paper-setting__name">Delay speed scale (×)</span>
+                  <input
+                    className="paper-setting__field mono"
+                    type="text"
+                    placeholder={state?.paper.transfer_delay_scale ?? '1'}
+                    value={form.transferDelayScale}
+                    onChange={(e) => updateField('transferDelayScale', e.target.value)}
+                    inputMode="decimal"
+                  />
+                  <span className="paper-setting__hint">
+                    1 = real network ETA · 0.1 = 10× faster confirmations
+                  </span>
+                </label>
+              </div>
+
+              <div className="settings-group">
+                <div className="settings-group__title">Alerts &amp; webhooks</div>
+                <label className="paper-setting">
+                  <span className="paper-setting__name">Alert min spread (bps)</span>
+                  <input
+                    className="paper-setting__field mono"
+                    type="text"
+                    placeholder={state?.alerts?.min_bps ?? '40'}
+                    value={form.alertMinBps}
+                    onChange={(e) => updateField('alertMinBps', e.target.value)}
+                    inputMode="decimal"
+                  />
+                </label>
+                <label className="paper-toggle">
+                  <input
+                    type="checkbox"
+                    checked={form.alertSound ?? (state?.alerts?.sound_enabled ?? false)}
+                    onChange={(e) => {
+                      dispatch({
+                        type: 'setBool',
+                        field: 'alertSound',
+                        value: e.target.checked,
+                      })
+                    }}
+                  />
+                  <span>Browser sound alerts</span>
+                </label>
+                <label className="paper-toggle">
+                  <input
+                    type="checkbox"
+                    checked={form.alertOnHalt ?? (state?.alerts?.alert_on_halt ?? true)}
+                    onChange={(e) => {
+                      dispatch({
+                        type: 'setBool',
+                        field: 'alertOnHalt',
+                        value: e.target.checked,
+                      })
+                    }}
+                  />
+                  <span>Alert on stop-loss halt</span>
+                </label>
+                <label className="paper-setting">
+                  <span className="paper-setting__name">
+                    Webhook URL (Discord / Slack / Telegram)
+                  </span>
+                  <div className="preset-row">
+                    <input
+                      className="paper-setting__field mono"
+                      type="url"
+                      placeholder={
+                        state?.alerts?.webhook_configured
+                          ? 'Webhook configured (enter new URL or Clear)'
+                          : 'https://discord.com/api/webhooks/…'
+                      }
+                      value={form.alertWebhookUrl}
+                      onChange={(e) =>
+                        dispatch({ type: 'setWebhook', value: e.target.value })
+                      }
+                    />
+                    {state?.alerts?.webhook_configured && (
+                      <button
+                        type="button"
+                        className="btn btn--ghost btn--sm"
+                        onClick={() => dispatch({ type: 'setWebhook', value: '' })}
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                  <span className="paper-setting__hint">
+                    HTTPS allowlist only: discord.com, hooks.slack.com, api.telegram.org
+                  </span>
+                </label>
+              </div>
+
               <div className="settings-group settings-group--wide">
                 <div className="settings-group__title">Exchange fees (maker / taker %)</div>
                 <div className="fee-grid">
@@ -928,6 +1142,14 @@ export const SettingsDrawer = memo(SettingsDrawerImpl, (prev, next) => {
     ps.paper.orderbook_depth === ns.paper.orderbook_depth &&
     ps.paper.poll_interval === ns.paper.poll_interval &&
     ps.paper.stale_after === ns.paper.stale_after &&
+    ps.paper.execution_latency_ms === ns.paper.execution_latency_ms &&
+    ps.paper.simulate_latency_recheck === ns.paper.simulate_latency_recheck &&
+    ps.paper.transfer_delay_enabled === ns.paper.transfer_delay_enabled &&
+    ps.paper.transfer_delay_scale === ns.paper.transfer_delay_scale &&
+    ps.alerts?.min_bps === ns.alerts?.min_bps &&
+    ps.alerts?.sound_enabled === ns.alerts?.sound_enabled &&
+    ps.alerts?.alert_on_halt === ns.alerts?.alert_on_halt &&
+    ps.alerts?.webhook_configured === ns.alerts?.webhook_configured &&
     ps.paper.effective_threshold_min === ns.paper.effective_threshold_min &&
     ps.paper.effective_threshold_max === ns.paper.effective_threshold_max &&
     ps.presets.length === ns.presets.length &&

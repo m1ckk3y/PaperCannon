@@ -2,48 +2,52 @@
 
 # PaperCannon
 
-Cross-exchange crypto arbitrage paper-trading dashboard built with **Node.js, TypeScript, Express 5, React 19, and Vite 8**.
+Cross-exchange crypto arbitrage paper-trading terminal built with **Node.js, TypeScript, Express 5, React 19, and Vite 8**.
 
-Polls public REST ticker and order-book feeds across **Kraken, Gate.io, SafeTrade, LBank, BigONE, and Bybit**, computes net spreads after trading fees, order-book slippage, and staleness penalties, and runs an in-memory paper-trading engine with realistic cross-exchange inventory accounting, network-aware withdrawal fees, lazy auto-rebalancing, and a live Settings drawer.
+Streams public WebSocket and REST ticker & order-book feeds across **Kraken, Gate.io, SafeTrade, LBank, BigONE, and Bybit**, computes net spreads after trading fees, order-book slippage, and staleness penalties, and runs a persistent paper-trading engine with realistic cross-exchange inventory accounting, network-aware withdrawal fees, optional on-chain confirmation delays, execution-latency order-book re-checks, live analytics, offline replay backtesting, and SSRF-safe alerts.
 
 ## Exchanges
 
-| Exchange  | Pair format | Public REST endpoints used |
+| Exchange  | Pair format | Public market data feeds |
 |---|---|---|
-| Kraken    | `BTC/USDT` (resolves legacy `XBT`/`XXBT`/`XDG`/`ZUSD` keys) | `/0/public/Ticker` (batch), `/0/public/Depth` |
-| Gate.io   | `BTC_USDT` | `/api/v4/spot/tickers` (batch), `/api/v4/spot/order_book` |
-| SafeTrade | `btcusdt` | `/api/v2/peatio/public/markets/{market}/tickers`, `/depth` |
-| LBank     | `btc_usdt` | `/v2/depth.do` |
-| BigONE    | `BTC-USDT` | `/api/v3/asset_pairs/tickers` (batch), `/depth` |
-| Bybit     | `BTCUSDT` | `/v5/market/tickers` (batch), `/v5/market/orderbook` |
+| Kraken    | `BTC/USDT` (resolves legacy `XBT`/`XXBT`/`XDG`/`ZUSD` keys) | WebSocket v2 (`ticker`) + REST `/0/public/Ticker` (batch), `/0/public/Depth` |
+| Gate.io   | `BTC_USDT` | WebSocket v4 (`spot.tickers`) + REST `/api/v4/spot/tickers` (batch), `/api/v4/spot/order_book` |
+| SafeTrade | `btcusdt` | REST `/api/v2/peatio/public/markets/{market}/tickers`, `/depth` |
+| LBank     | `btc_usdt` | REST `/v2/depth.do` |
+| BigONE    | `BTC-USDT` | REST `/api/v3/asset_pairs/tickers` (batch), `/depth` |
+| Bybit     | `BTCUSDT` | WebSocket v5 (`tickers.*`) + REST `/v5/market/tickers` (batch), `/v5/market/orderbook` |
 
-No API keys are required — all market data comes from public endpoints. Connectors cache missing/delisted pairs for 30 minutes (`MissingCache`), apply exponential cooldowns on transient timeouts/429/5xx errors, and temporarily back off for 5 minutes when an exchange returns Cloudflare or geo-restriction errors (for example, Bybit `403` responses in restricted regions or SafeTrade challenges).
+No API keys are required — all market data comes from public endpoints. Connectors track live health telemetry (transport `WS`/`REST`, latency EMA, cooldowns, hard blocks), cache missing pairs for 30 minutes (`MissingCache`), and back off automatically on timeouts, rate limits, or regional blocks.
 
 ## Project layout
 
 ```
-server.ts                # Express 5 API server, security middleware, Vite dev middleware / static serving
+server.ts                # Express 5 API server, SSE /api/stream, export, replay routes, security middleware
 server/
-  config.ts              # Env defaults, exchange fees, withdrawal fees, transfer networks, default presets
-  exchanges.ts           # Public REST connectors for Kraken, Gate.io, SafeTrade, LBank, BigONE, Bybit
+  alerts.ts              # SSRF-safe webhook validator (Discord/Slack/Telegram HTTPS allowlist) & AlertManager
+  config.ts              # Env defaults, exchange fees, withdrawal fees, transfer networks & confirm ETAs
+  exchanges.ts           # Public REST connectors & VenueBackoff health telemetry
   mutex.ts               # AsyncMutex serializing concurrent paper-engine mutations
-  paper.ts               # PaperEngine: balances, trades, lazy rebalancing, route selection, PnL, stop-loss
-  scanner.ts             # MarketPipeline: polling loop, tick pool, real-book re-pricing, opportunity log
+  paper.ts               # PaperEngine: balances, in-flight transfers, latency re-check, fee revaluation, analytics
+  replay.ts              # Built-in volatile session, live MarketRecorder, deterministic Replay Backtester
+  scanner.ts             # MarketPipeline: WS + REST ingestion, real-book re-pricing, alerts, frame recording
   spread.ts              # Cross-exchange spread, fee, slippage, decay, and staleness math
+  storage.ts             # Atomic local JSON persistence (./data/state.json & ./data/recordings/*.json)
   symbols.ts             # Canonical pair normalization and exchange ticker formatting
   types.ts               # Shared backend TypeScript interfaces
-  engine.test.ts         # Unit and HTTP API integration tests (node:test)
+  ws-feeds.ts            # Native Node WebSocket client manager & pure parsers for Kraken, Gate.io, Bybit
+  engine.test.ts         # 27 unit & HTTP API integration tests (node:test)
 frontend/
   index.html             # App entry HTML and metadata
   vite.config.ts         # Vite 8 config (host 0.0.0.0, port 3000, HMR disabled)
   src/
-    App.tsx              # Dashboard root shell, state polling, and theme wiring
-    App.css              # Responsive dark/light dashboard and table styles
+    App.tsx              # Dashboard root shell, SSE EventSource + polling fallback, workbench tabs, sound alerts
+    App.css              # Variation 5 terminal layout, dark/light theme, analytics charts, responsive styles
     index.css            # Design tokens, typography, and theme variables
     theme.ts             # Dark/light theme persistence helper (localStorage key: arb.theme)
     types.ts             # Frontend API response types
-    components/          # Header, HeroStrip, TickersPanel, TradesPanel, OpportunitiesPanel, PaperSidebar, SettingsDrawer
-    utils/format.ts      # Number, bps, timestamp, and preset formatting helpers
+    components/          # Common, Header, HeroStrip, TickersPanel, TradesPanel, OpportunitiesPanel, AnalyticsPanel, ReplayPanel, PaperSidebar, SettingsDrawer
+    utils/               # format.ts (formatting/parsing), sound.ts (Web Audio API alerts)
 ```
 
 ## Quick start
@@ -71,8 +75,9 @@ Copy `.env.example` or export any of the optional overrides before starting:
 | Variable | Default | Description |
 |---|---|---|
 | `PORT` | `3000` | HTTP server listen port (`0.0.0.0`) |
+| `ARBITRAGE_DATA_DIR` | `./data` | Directory for atomic state & replay recording persistence |
 | `ARBITRAGE_NET_BPS_THRESHOLD` | `30` | Minimum net spread (in bps) to flag/execute an opportunity |
-| `ARBITRAGE_POLL_INTERVAL` | `2` | Market polling interval in seconds |
+| `ARBITRAGE_POLL_INTERVAL` | `2` | Fallback REST polling interval in seconds |
 | `ARBITRAGE_PAPER_STARTING_QUOTE` | `1000` | Starting `USDT` balance per exchange |
 | `ARBITRAGE_PAPER_BASE_SEED_QUOTE` | `1000` | `USDT` equivalent of each watched base asset seeded per exchange |
 | `ARBITRAGE_PAPER_NOTIONAL_PCT` | `0.37` | Per-trade size as a fraction of starting capital (`0.37` = 37%) |
@@ -81,93 +86,65 @@ Copy `.env.example` or export any of the optional overrides before starting:
 
 ## Dashboard overview
 
-The UI polls `GET /api/state` sequentially every second and supports dark and light themes (saved in `localStorage`).
+The UI streams updates via **Server-Sent Events (`GET /api/stream`)** (`live · sse`) with automatic sequential polling fallback (`GET /api/state`, `live · poll`), and supports dark and light themes persisted in `localStorage`.
 
 - **Top bar:** `PaperCannon` title, server clock, **Settings** drawer button, and theme toggle.
 - **Left column:**
   - **Best Opportunity & Net PnL:** live top net spread across enabled exchanges/pairs alongside net paper PnL (gross PnL minus withdrawal fees).
-  - **Tickers:** live bid/ask matrix across all 6 exchanges, inline `on/off` toggles per exchange column and per pair row, and an inline add/remove symbol bar.
-  - **Paper trades:** executed simulated trades with route, filled size, buy/sell VWAP prices, trading fees, and PnL.
-  - **Recent opportunities:** rolling log of detected spreads above threshold.
+  - **Tickers:** live bid/ask matrix across all 6 exchanges with per-venue health status dots (`ok`/`warn`/`blocked`), `WS` badges, hover latency/cooldown tooltips, inline `on/off` toggles, and an inline add/remove symbol bar.
+  - **Workbench tabs:**
+    - **Trades:** executed simulated trades with inline search, profitable-only filter, and `CSV` / `JSON` export.
+    - **Opportunities:** rolling log of detected spreads with search, minimum bps filter, and `CSV` / `JSON` export.
+    - **Analytics:** interactive SVG Equity Curve (Gross vs Net PnL), KPI summary (net PnL, win rate, avg net bps, volume, max drawdown, latency missed fills), and profitability breakdown tables by pair and by route.
+    - **Backtest:** live market session recorder (`Record Live` / `Stop & Save`, up to 600 frames), built-in `sample-volatile-session` dataset (60 frames), deterministic offline replay runner with preset/parameter overrides, and multi-run comparison table.
 - **Right column (Paper trading):**
-  - **Controls:** Pause/Resume trading and Reset (re-seeds balances from live mid-prices and clears trades/transfers).
-  - **Balances:** per-exchange asset inventory with low-balance indicators.
-  - **Withdrawal fees paid:** per-exchange and per-asset withdrawal fees converted to quote currency, with an aligned **Total** footer row.
-  - **Rebalance moves:** manual cross-exchange transfer form plus the transfer history (showing chosen network and fee).
+  - **Controls:** Pause/Resume trading and Reset.
+  - **Balances:** per-exchange asset inventory with low-balance warnings and incoming `+in-flight` indicators when on-chain transfer delays are enabled.
+  - **Withdrawal fees paid:** per-exchange and per-asset withdrawal fees converted to quote currency (automatically revaluing unpriced asset fees once quotes arrive).
+  - **Rebalance moves:** manual cross-exchange transfer form, `in_flight` confirmation ETA tags, transfer history, and `CSV` / `JSON` export.
+
+## Simulation realism, replay backtester & alerts
+
+- **On-chain transfer confirmation delays:** Enable **On-chain transfer confirmation delays** in **Settings → Simulation realism** to lock cross-exchange transfers in `in_flight` status for each network's confirmation ETA (scalable via `transfer_delay_scale`, e.g. `0.1` for 10× faster confirmations). Incoming balances prevent redundant double-refills while remaining unspendable until settlement.
+- **Execution-latency order-book re-check:** Configure `execution_latency_ms` and enable **Re-check orderbook after latency** to simulate order-book drift during execution delay and track missed fills in Analytics.
+- **Automatic fee revaluation:** Withdrawal fees incurred before a base asset's USDT price has been observed are queued and automatically revalued in USDT as soon as quotes arrive.
+- **Offline replay backtester:** Use the **Backtest** tab to record live market snapshots or test against the built-in `sample-volatile-session` recording. Compare parameter sets (threshold bps, trade size %, auto-rebalance, chain delays, or saved presets) side by side without affecting live paper state.
+- **Alerts & webhooks:** Configure minimum spread threshold (`alert_min_bps`), Web Audio API browser chimes (`alert_sound`), stop-loss halt alerts (`alert_on_halt`), and optional Discord/Slack/Telegram HTTPS webhooks (`alert_webhook_url`) in **Settings → Alerts & webhooks**.
 
 ## HTTP API
 
 All endpoints are served from the same origin on port `3000`:
 
 - `GET /health` — liveness check (`{ "status": "ok" }`).
-- `GET /api/state` — full snapshot: ticks, spreads, opportunities, balances, trades, transfers, withdrawal fee breakdown, effective thresholds, and presets.
-- `GET /api/symbols` — list of watched pairs (default: `BTC/USDT`, `ETH/USDT`, `SOL/USDT`).
-- `POST /api/symbols` — `{ "symbol": "DOGE/USDT" }` adds a pair (up to 30 watched pairs), immediately fetches quotes, and seeds base inventory.
-- `DELETE /api/symbols?symbol=DOGE/USDT` — removes a pair from the watchlist and clears its tick/spread entries.
-- `PATCH /api/settings` — atomically validates and updates runtime settings (threshold, notional, rebalancing, fee ceiling, stop-loss, cooldown, poll interval, staleness, maker/taker fees). Any invalid field returns `400` without mutating state.
-- `GET /api/settings/presets` — list saved presets (includes built-in `seed-1000` preset ready to activate).
-- `POST /api/settings/presets` — `{ "name": "...", "settings": { ... } }` creates or updates a preset (up to 30 presets).
-- `POST /api/settings/presets/activate` — `{ "name": "...", "settings": { ... } }` applies a preset atomically and marks it active.
-- `DELETE /api/settings/presets/:name` — deletes a preset.
-- `POST /api/paper/pause` / `POST /api/paper/resume` — pause or resume paper execution while keeping market scanning active.
-- `POST /api/paper/rebalance` — manually trigger a cross-exchange rebalance across all assets.
-- `POST /api/paper/transfer` — `{ "asset", "from_exchange", "to_exchange", "amount" }` moves inventory on the cheapest shared transfer network.
-- `POST /api/paper/trading-toggle` — `{ "kind": "symbol" | "exchange", "key": "...", "enabled": true | false }` disables or re-enables trading on a pair or exchange without removing it from the price matrix.
-- `POST /api/paper/reset` — resets paper balances, trades, transfers, and fee counters using fresh live prices.
+- `GET /api/state` — full snapshot including ticks, spreads, opportunities, `exchange_health`, `recording`, `alerts`, `paper.analytics`, `paper.in_flight`, balances, trades, transfers, and presets.
+- `GET /api/stream` — Server-Sent Events (SSE) push stream of `/api/state` payloads (capped at 32 concurrent clients).
+- `GET /api/export?dataset=trades|opportunities|transfers&format=csv|json` — downloadable CSV (formula-injection safe) or JSON export.
+- `GET /api/replay/recordings` — lists the built-in sample recording and saved live recordings.
+- `POST /api/replay/record/start` / `POST /api/replay/record/stop` — starts or stops & saves a live market recording.
+- `POST /api/replay/run` — `{ "recording_id", "preset_name"?, "overrides"? }` executes a deterministic offline backtest and returns KPIs, equity curve, and pair/route stats.
+- `DELETE /api/replay/recordings/:id` — deletes a user-saved recording.
+- `GET /api/symbols`, `POST /api/symbols`, `DELETE /api/symbols?symbol=...` — manage watched pairs (up to 30).
+- `PATCH /api/settings` — atomically validates and updates runtime settings (including `execution_latency_ms`, `simulate_latency_recheck`, `transfer_delay_enabled`, `transfer_delay_scale`, `alert_min_bps`, `alert_sound`, `alert_on_halt`, `alert_webhook_url`).
+- `GET /api/settings/presets`, `POST /api/settings/presets`, `POST /api/settings/presets/activate`, `DELETE /api/settings/presets/:name` — preset management.
+- `POST /api/paper/pause`, `POST /api/paper/resume`, `POST /api/paper/rebalance`, `POST /api/paper/transfer`, `POST /api/paper/trading-toggle`, `POST /api/paper/reset` — paper engine controls.
 
-### API protections
+### API & security protections
 
-Mutating `/api/*` routes (`POST`, `PATCH`, `DELETE`) enforce:
-
-- **Same-origin verification:** browser requests with a mismatched `Origin` header vs `Host` / `X-Forwarded-Host` receive `403`.
-- **Per-IP rate limiting:** sliding window capped at `120` mutations per minute (`429` when exceeded).
-- **Strict input validation:** finite numeric bounds, boolean checks, exchange allow-listing, preset key allow-listing, prototype-pollution guards, and a `64 KB` JSON body limit (`400` / `413` JSON responses, never HTML stack traces).
-- **Optional Bearer token guard:** `createApiApp({ apiToken })` supports constant-time Bearer token validation (`401`) for programmatic deployments while allowing same-origin browser usage without manual token configuration by default.
-
-## Transfer networks & withdrawal fees
-
-Built-in transfer routes (`DEFAULT_PAPER_NETWORKS` in `server/config.ts`) model per-exchange, per-asset networks with withdrawal fee, minimum withdrawal amount, and separate `wd` / `dep` availability flags.
-
-When transferring `asset` from exchange `A` to exchange `B`:
-
-1. Both exchanges' network tables are intersected on canonical network names (handling aliases such as `BSC` / `BEP20`, `TRC20` / `TRON`, `ERC20` / `ETH`, `SOL` / `SPL`, `ARBITRUM ONE`, etc.).
-2. Only networks with `wd: true` on `A` and `dep: true` on `B` are eligible.
-3. The cheapest eligible network is picked (with deterministic tie-breaking); if no route exists or the amount is below minimum / above available balance, the transfer is refused cleanly.
-4. The source pays `amount + fee`, the destination receives the full `amount`, and the fee is recorded in `withdrawal_fees_paid` and `withdrawal_fees_breakdown`.
-
-## Core paper-engine invariants
-
-1. **Dual-leg balance check:** a trade executes only if `buy_exchange` holds enough quote (`amount * buy_vwap * (1 + buy_fee)`) and `sell_exchange` holds enough base (`amount`).
-2. **Real order-book re-pricing:** candidate opportunities are re-priced against real L2 depth (`paper_liquidity_depth` levels, default `20`) on both venues before execution, shrinking size to available book liquidity and skipping fills below `paper_min_trade_quote` (default `50` USDT).
-3. **Fee ceiling:** when enabled (`paper_fee_ceiling_enabled`), trades whose combined trading fees exceed `paper_max_fee_to_margin_ratio` × net margin (default `1.5`) are skipped.
-4. **Lazy auto-rebalancing:** triggered only when inventory falls below `buffer_trades * trade_size`, pulling from the most surplus venue up to `target_trades * trade_size` (`buffer_trades < target_trades` enforced).
-5. **Stop-loss guard:** setting `stop_pnl_loss` halts new paper trades once net PnL drops below `-stop_pnl_loss` until reset or raised.
-6. **Outlier quote & cross-pair protection:** seeding filters extreme price outliers (`MAX_PRICE_SPREAD = 3`, `MAX_SEED_FACTOR = 10`) and seeds `USDT`-quoted pairs first so non-USDT cross-pairs (e.g. `DOGE/BTC`) can be valued via live `USDT` reference prices.
-7. **Concurrency safety:** all state-changing paper operations (`execute`, `transfer`, `rebalanceAll`, `seed`) acquire `AsyncMutex`.
-
-## Default exchange trading fees
-
-Configured in `server/config.ts` and editable live in the Settings drawer (`maker_fees` / `taker_fees`):
-
-| Exchange | Maker | Taker |
-|---|---|---|
-| Kraken | `0.16%` | `0.26%` |
-| Gate.io | `0.20%` | `0.20%` |
-| SafeTrade | `0.10%` | `0.10%` |
-| LBank | `0.20%` | `0.20%` |
-| BigONE | `0.10%` | `0.10%` |
-| Bybit | `0.10%` | `0.10%` |
+- **Same-origin verification & rate limiting:** mutating `/api/*` routes verify `Origin` vs `Host` (`403`) and enforce a `120`/min per-IP sliding-window limit (`429`).
+- **SSRF-safe webhook alerts:** outbound `alert_webhook_url` accepts only `https://` URLs on explicitly allowlisted Discord, Slack, and Telegram hosts (`discord.com`, `discordapp.com`, `hooks.slack.com`, `api.telegram.org`), blocking IP literals, localhost, private networks, non-443 ports, redirects, and embedded credentials.
+- **Path-confined atomic persistence:** recording IDs are strictly validated (`^[A-Za-z0-9_-]{1,48}$`) and resolved within the configured `./data/recordings` directory using atomic temp-file writes.
+- **Safe CSV export:** formula-triggering prefixes (`=`, `@`, `+`, `-`, `\t`, `\r`) in string cells are neutralized before quoting.
+- **Strict input validation & optional Bearer auth:** finite numeric bounds, exchange/preset allow-lists, prototype-pollution guards, `64 KB` body cap, and optional `createApiApp({ apiToken })` constant-time Bearer token authentication.
 
 ## Testing & linting
 
 ```bash
-npm test       # runs 18 unit & API integration tests (tsx --test server/engine.test.ts)
+npm test       # runs 27 unit & API integration tests (tsx --test server/engine.test.ts)
 npm run lint   # runs oxlint + tsc --noEmit on frontend and server
 ```
 
 ## Notes & limitations
 
-- **In-memory state:** watchlist, settings, presets, switches, balances, trades, and transfers live in memory and reset when the Node process restarts.
+- **Local persistence:** state and recordings are stored atomically in `./data/` (git-ignored) and automatically restored across server restarts.
 - **Floating-point rounding:** balances and PnL use IEEE-754 numbers rounded to 8 decimals for quote currency (`roundMoney`) and 10 decimals for base assets (`roundAsset`).
-- **Simulated execution only:** paper trades assume instant fills against the fetched L2 snapshot and instant cross-exchange transfers (no on-chain confirmation delay or partial-fill race conditions).
-- **Regional exchange access:** exchanges such as Bybit or SafeTrade may restrict certain cloud/datacenter IP ranges; when blocked, their connectors back off automatically while the remaining exchanges continue scanning normally.
+- **Regional exchange access:** exchanges such as Bybit or SafeTrade may restrict certain datacenter IP ranges; their connectors back off automatically and report status in the exchange health indicator while remaining venues continue scanning normally.

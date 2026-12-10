@@ -1,7 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import type { AddressInfo } from 'node:net'
-import { createApiApp, parseFiniteNum } from '../server.ts'
+import { createApiApp, csvCell, parseFiniteNum } from '../server.ts'
+import { validateWebhookUrl } from './alerts.ts'
 import { createDefaultSettings } from './config.ts'
 import {
   findKrakenEntry,
@@ -12,10 +16,17 @@ import {
   VenueBackoff,
 } from './exchanges.ts'
 import { filterOutlierPrices, PaperEngine } from './paper.ts'
+import { BUILTIN_RECORDING, runReplayBacktest } from './replay.ts'
 import { MarketPipeline } from './scanner.ts'
 import { computeSpread, crossingSpreads, estimateSlippage, THIN_BOOK_SLIPPAGE } from './spread.ts'
+import { LocalStorageStore, validateRecordingId } from './storage.ts'
 import { normalizeSymbol, parseSymbol, toExchangeSymbol } from './symbols.ts'
 import type { ExchangeConnector, OrderBook, Tick } from './types.ts'
+import {
+  parseBybitWsMessage,
+  parseGateWsMessage,
+  parseKrakenWsMessage,
+} from './ws-feeds.ts'
 
 test('symbol normalization and exchange mapping', () => {
   assert.equal(normalizeSymbol('doge-usdt'), 'DOGE/USDT')
@@ -705,5 +716,302 @@ test('seedAll clears stale opportunities, deduplicates repeated routes, and API 
     await new Promise<void>((resolve) => server.close(() => resolve()))
   }
 })
+
+test('PaperEngine analytics computes win rate, avg bps, volume, max drawdown, and per-pair/route stats', async () => {
+  const settings = createDefaultSettings()
+  settings.net_bps_threshold = 10
+  settings.opportunity_cooldown = 0
+  settings.paper_auto_rebalance = false
+  const paper = new PaperEngine(settings)
+  paper.seed(['gate', 'kraken'])
+  paper.registerSymbol('BTC/USDT', 100, ['gate', 'kraken'])
+  paper.seedSymbolBase('BTC/USDT')
+
+  const buyTick: Tick = { exchange: 'gate', symbol: 'BTC/USDT', bid: 99.9, ask: 100, last: 100, tsMs: Date.now() }
+  const sellTick: Tick = { exchange: 'kraken', symbol: 'BTC/USDT', bid: 102, ask: 102.1, last: 102, tsMs: Date.now() }
+  const spread = computeSpread({
+    symbol: 'BTC/USDT',
+    buyBook: { exchange: 'gate', symbol: 'BTC/USDT', bids: [{ price: 99.9, size: 100 }], asks: [{ price: 100, size: 100 }] },
+    sellBook: { exchange: 'kraken', symbol: 'BTC/USDT', bids: [{ price: 102, size: 100 }], asks: [{ price: 102.1, size: 100 }] },
+    buyFee: { maker: 0.002, taker: 0.002 },
+    sellFee: { maker: 0.0016, taker: 0.0026 },
+    notional: 370,
+    depth: 5,
+    roundTrip: true,
+  })
+
+  const trade = await paper.execute(spread, buyTick, sellTick)
+  assert.ok(trade)
+  // Trigger a withdrawal fee to create measurable drawdown from peak net PnL
+  assert.equal(paper.transfer('USDT', 'kraken', 'gate', 100), true)
+
+  const a = paper.analytics()
+  assert.equal(a.trade_count, 1)
+  assert.equal(a.win_count, 1)
+  assert.equal(a.win_rate, 100)
+  assert.ok(a.avg_net_bps > 50)
+  assert.ok(a.total_volume_quote >= 360)
+  assert.ok(a.max_drawdown > 0, 'transfer fee after peak creates positive drawdown')
+  assert.ok(a.equity_curve.length >= 3)
+  assert.equal(a.by_symbol[0]?.symbol, 'BTC/USDT')
+  assert.equal(a.by_route[0]?.route, 'gate->kraken')
+})
+
+test('on-chain transfer delays lock funds in_flight, prevent double-refill, and settle after ETA', () => {
+  const settings = createDefaultSettings()
+  settings.transfer_delay_enabled = true
+  settings.transfer_delay_scale = 1
+  settings.paper_rebalance_buffer_trades = 1
+  settings.paper_rebalance_target_trades = 3
+  settings.paper_trade_notional = 100
+  settings.paper_notional_pct = null
+  const paper = new PaperEngine(settings)
+  paper.seed(['gate', 'kraken'])
+  paper.setBalance('kraken', 'USDT', 50) // depleted (< floor 100)
+  paper.setBalance('gate', 'USDT', 800)  // surplus
+
+  const t0 = 1_700_000_000_000
+  const moved1 = paper.rebalanceAll(t0)
+  assert.equal(moved1, 1)
+  assert.equal(paper.transfers[0].status, 'in_flight')
+  assert.equal(paper.getBalance('kraken', 'USDT'), 50, 'destination not credited before ETA')
+  assert.ok((paper.inFlightBalances(t0).kraken?.USDT ?? 0) > 200)
+
+  // Calling rebalanceAll again before ETA must NOT double-refill kraken
+  const moved2 = paper.rebalanceAll(t0 + 5_000)
+  assert.equal(moved2, 0)
+  assert.equal(paper.pendingTransfers.length, 1)
+
+  // After confirmation ETA passes, funds settle into kraken balance
+  const confirmSec = paper.transfers[0].confirm_sec ?? 30
+  const settled = paper.settleDueTransfers(t0 + (confirmSec + 1) * 1000)
+  assert.equal(settled, 1)
+  assert.equal(paper.transfers[0].status, 'settled')
+  assert.ok(paper.getBalance('kraken', 'USDT') >= 299)
+  assert.equal(paper.pendingTransfers.length, 0)
+})
+
+test('withdrawal fees paid before asset price is known are automatically revalued in USDT once price arrives', () => {
+  const settings = createDefaultSettings()
+  const paper = new PaperEngine(settings)
+  paper.seed(['gate', 'kraken'])
+  paper.setBalance('gate', 'SOL', 10)
+  paper.setBalance('kraken', 'SOL', 10)
+
+  // Transfer SOL before SOL/USDT refPrice is registered (fee = 0.01 SOL)
+  assert.equal(paper.transfer('SOL', 'gate', 'kraken', 2), true)
+  assert.equal(paper.rebalanceCostTotal(), 0, 'initially unpriced while SOL price is unknown')
+
+  // Once SOL/USDT is registered at 200 USDT, 0.01 SOL fee must revalue to 2.00 USDT
+  paper.registerSymbol('SOL/USDT', 200, ['gate', 'kraken'])
+  assert.ok(Math.abs(paper.rebalanceCostTotal() - 2.0) < 1e-6)
+})
+
+test('execution latency re-check tracks missed fills when orderbook shifts during delay', async () => {
+  const settings = createDefaultSettings()
+  settings.net_bps_threshold = 30
+  settings.execution_latency_ms = 15
+  settings.simulate_latency_recheck = true
+  const paper = new PaperEngine(settings)
+  paper.seed(['gate', 'kraken'])
+  paper.registerSymbol('BTC/USDT', 100, ['gate', 'kraken'])
+  paper.seedSymbolBase('BTC/USDT')
+
+  // Orderbooks returned after latency sleep have collapsed spread (ask=100, bid=100.05)
+  const collapsedConn = (name: string, ask: number, bid: number): ExchangeConnector => ({
+    name,
+    getTicker: async () => ({ exchange: name, symbol: 'BTC/USDT', bid, ask, last: ask, tsMs: Date.now() }),
+    getOrderbook: async () => ({
+      exchange: name,
+      symbol: 'BTC/USDT',
+      bids: [{ price: bid, size: 100 }],
+      asks: [{ price: ask, size: 100 }],
+    }),
+  })
+  paper.attachConnectors({
+    gate: collapsedConn('gate', 100, 99.95),
+    kraken: collapsedConn('kraken', 100.1, 100.05),
+  })
+
+  const spread = computeSpread({
+    symbol: 'BTC/USDT',
+    buyBook: { exchange: 'gate', symbol: 'BTC/USDT', bids: [{ price: 99.9, size: 100 }], asks: [{ price: 100, size: 100 }] },
+    sellBook: { exchange: 'kraken', symbol: 'BTC/USDT', bids: [{ price: 102, size: 100 }], asks: [{ price: 102.1, size: 100 }] },
+    buyFee: { maker: 0.002, taker: 0.002 },
+    sellFee: { maker: 0.0016, taker: 0.0026 },
+    notional: 370,
+    depth: 5,
+    roundTrip: true,
+  })
+  const trade = await paper.execute(
+    spread,
+    { exchange: 'gate', symbol: 'BTC/USDT', bid: 99.9, ask: 100, last: 100, tsMs: Date.now() },
+    { exchange: 'kraken', symbol: 'BTC/USDT', bid: 102, ask: 102.1, last: 102, tsMs: Date.now() },
+  )
+  assert.equal(trade, null)
+  assert.equal(paper.analytics().latency_missed_fills, 1)
+})
+
+test('WebSocket ticker message parsers decode Kraken v2, Gate v4, and Bybit v5 payloads', () => {
+  const krakenTicks = parseKrakenWsMessage(
+    {
+      channel: 'ticker',
+      type: 'update',
+      data: [{ symbol: 'BTC/USDT', bid: 84000, ask: 84005, last: 84002 }],
+    },
+    new Set(['BTC/USDT']),
+    12345,
+  )
+  assert.equal(krakenTicks.length, 1)
+  assert.equal(krakenTicks[0].exchange, 'kraken')
+  assert.equal(krakenTicks[0].bid, 84000)
+
+  const gateTicks = parseGateWsMessage(
+    {
+      channel: 'spot.tickers',
+      event: 'update',
+      result: { currency_pair: 'ETH_USDT', highest_bid: '3100.5', lowest_ask: '3101.0', last: '3100.8' },
+    },
+    new Map([['ETH_USDT', 'ETH/USDT']]),
+    12345,
+  )
+  assert.equal(gateTicks.length, 1)
+  assert.equal(gateTicks[0].symbol, 'ETH/USDT')
+
+  const bybitTicks = parseBybitWsMessage(
+    {
+      topic: 'tickers.SOLUSDT',
+      data: { symbol: 'SOLUSDT', bid1Price: '185.1', ask1Price: '185.2', lastPrice: '185.15' },
+    },
+    new Map([['SOLUSDT', 'SOL/USDT']]),
+    12345,
+  )
+  assert.equal(bybitTicks.length, 1)
+  assert.equal(bybitTicks[0].exchange, 'bybit')
+})
+
+test('LocalStorageStore persists and restores state atomically and blocks recording path traversal', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'papercannon-test-'))
+  try {
+    assert.throws(() => validateRecordingId('../etc/passwd'))
+    assert.throws(() => validateRecordingId('bad/id'))
+    assert.equal(validateRecordingId('valid_rec-01'), 'valid_rec-01')
+
+    const app1 = createApiApp({ persistDir: tmpDir })
+    app1.paper.seed(['gate', 'kraken'])
+    assert.equal(app1.paper.transfer('USDT', 'gate', 'kraken', 120), true)
+    app1.flushPersist()
+
+    // Recreate app pointing at same persistDir -> must restore balances & transfer history
+    const app2 = createApiApp({ persistDir: tmpDir })
+    assert.equal(app2.restoredState, true)
+    assert.equal(app2.paper.transfers.length, 1)
+    assert.ok(Math.abs(app2.paper.getBalance('kraken', 'USDT') - 1120) < 1e-6)
+
+    const store = new LocalStorageStore(tmpDir)
+    assert.throws(() => store.loadRecording('../state'))
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('runReplayBacktest deterministically simulates BUILTIN_RECORDING and reflects parameter changes', async () => {
+  const settings = createDefaultSettings()
+  const runA = await runReplayBacktest(BUILTIN_RECORDING, settings, {
+    threshold_bps: 15,
+    auto_rebalance: true,
+    transfer_delay_enabled: false,
+  })
+  const runB = await runReplayBacktest(BUILTIN_RECORDING, settings, {
+    threshold_bps: 15,
+    auto_rebalance: true,
+    transfer_delay_enabled: false,
+  })
+  assert.equal(runA.frames_processed, BUILTIN_RECORDING.frame_count)
+  assert.ok(runA.trades_count > 0, 'built-in volatile session must produce deterministic trades')
+  assert.equal(runA.net_pnl, runB.net_pnl, 'replay backtest must be deterministic')
+  assert.ok(runA.equity_curve.length >= 2)
+  assert.ok(runA.by_symbol.length > 0)
+})
+
+test('validateWebhookUrl enforces strict HTTPS allowlist and blocks SSRF targets', () => {
+  assert.equal(validateWebhookUrl(''), '')
+  assert.equal(
+    validateWebhookUrl('https://discord.com/api/webhooks/12345/token'),
+    'https://discord.com/api/webhooks/12345/token',
+  )
+  assert.equal(
+    validateWebhookUrl('https://hooks.slack.com/services/T00/B00/XXXX'),
+    'https://hooks.slack.com/services/T00/B00/XXXX',
+  )
+  assert.equal(
+    validateWebhookUrl('https://api.telegram.org/bot123/sendMessage'),
+    'https://api.telegram.org/bot123/sendMessage',
+  )
+
+  for (const bad of [
+    'http://discord.com/api/webhooks/1/2',
+    'http://127.0.0.1:8080/hook',
+    'https://169.254.169.254/latest/meta-data',
+    'https://localhost/api/webhooks/1/2',
+    'https://evil.example/webhook',
+    'https://user:pass@discord.com/api/webhooks/1/2',
+    'https://discord.com/not-a-webhook',
+  ]) {
+    assert.throws(() => validateWebhookUrl(bad), `must reject ${bad}`)
+  }
+})
+
+test('CSV export neutralizes formula injection and SSE /api/stream delivers state frames', async () => {
+  assert.equal(csvCell('=CMD()'), "'=CMD()")
+  assert.equal(csvCell('@SUM(A1:A2)'), "'@SUM(A1:A2)")
+  assert.equal(csvCell(-12.34), '-12.34')
+  assert.equal(csvCell('hello, "world"'), '"hello, ""world"""')
+
+  const { app, paper, closeStreams } = createApiApp()
+  paper.seed(['gate', 'kraken'])
+  paper.transfer('USDT', 'gate', 'kraken', 50)
+
+  const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s))
+  })
+  const { port } = server.address() as AddressInfo
+  const base = `http://127.0.0.1:${port}`
+
+  try {
+    // CSV export
+    const csvRes = await fetch(`${base}/api/export?dataset=transfers&format=csv`)
+    assert.equal(csvRes.status, 200)
+    assert.match(csvRes.headers.get('content-type') ?? '', /text\/csv/i)
+    const csvText = await csvRes.text()
+    assert.match(csvText, /id,ts,asset,from_exchange,to_exchange/)
+    assert.match(csvText, /USDT,gate,kraken,50/)
+
+    // Replay API run
+    const replayRes = await fetch(`${base}/api/replay/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ recording_id: 'sample-volatile-session', overrides: { threshold_bps: 15 } }),
+    })
+    assert.equal(replayRes.status, 200)
+    const replayBody = (await replayRes.json()) as { trades_count: number; net_pnl: number }
+    assert.ok(replayBody.trades_count > 0)
+
+    // SSE stream returns initial valid JSON frame
+    const sseController = new AbortController()
+    const sseRes = await fetch(`${base}/api/stream`, { signal: sseController.signal })
+    assert.equal(sseRes.status, 200)
+    assert.match(sseRes.headers.get('content-type') ?? '', /text\/event-stream/i)
+    const reader = sseRes.body!.getReader()
+    const chunk = await reader.read()
+    const text = new TextDecoder().decode(chunk.value)
+    assert.match(text, /^data: \{/)
+    sseController.abort()
+  } finally {
+    closeStreams()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+})
+
 
 

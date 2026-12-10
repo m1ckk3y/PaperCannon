@@ -6,10 +6,13 @@ import type {
   ExchangeConnector,
   FeeEstimate,
   OrderBook,
+  RecordedFrame,
   RuntimeSettings,
   SpreadResult,
   Tick,
+  VenueHealth,
 } from './types.ts'
+import { ExchangeWsManager } from './ws-feeds.ts'
 
 const MAX_OPPS = 200
 const MAX_BOOK_CACHE = 256
@@ -20,6 +23,13 @@ const OPP_DEDUP_MIN_MS = 10_000
 const OPP_DEDUP_BPS_DELTA = 5
 const MAX_OPP_DEDUP_KEYS = 256
 
+export interface PipelineCallbacks {
+  onOpportunity?: (spread: SpreadResult) => void
+  onHalt?: (reason: string) => void
+  onFrame?: (frame: RecordedFrame) => void
+  onStateChange?: () => void
+}
+
 export class MarketPipeline {
   symbols: string[]
   pool = new Map<string, Map<string, Tick>>()
@@ -28,12 +38,15 @@ export class MarketPipeline {
 
   private bookCache = new Map<string, { tsMs: number; book: OrderBook }>()
   private timer: ReturnType<typeof setTimeout> | null = null
+  private wsManager: ExchangeWsManager
   private running = false
   private polling = false
   private opMutex = new AsyncMutex()
   private scanMutex = new AsyncMutex()
   private lastWarnMs = new Map<string, number>()
   private lastOppLogged = new Map<string, { tsMs: number; netBps: number }>()
+  private lastHaltReason: string | null = null
+  private callbacks: PipelineCallbacks = {}
 
   constructor(
     public settings: RuntimeSettings,
@@ -42,6 +55,37 @@ export class MarketPipeline {
   ) {
     this.symbols = [...settings.symbols]
     this.paper.attachConnectors(connectors)
+    this.wsManager = new ExchangeWsManager(new Set(Object.keys(connectors)), (tick) => {
+      this.recordTick(tick)
+    })
+  }
+
+  setCallbacks(callbacks: PipelineCallbacks): void {
+    this.callbacks = { ...this.callbacks, ...callbacks }
+  }
+
+  exchangeHealth(): Record<string, VenueHealth> {
+    const out: Record<string, VenueHealth> = {}
+    const now = Date.now()
+    for (const [name, conn] of Object.entries(this.connectors)) {
+      const base: VenueHealth = conn.getHealth
+        ? conn.getHealth()
+        : {
+            exchange: name,
+            status: 'ok',
+            transport: 'rest',
+            latency_ms: null,
+            last_ok_ts: null,
+            cooldown_until: null,
+            last_error: null,
+          }
+      if (this.wsManager.isWsLive(name, now)) {
+        out[name] = { ...base, transport: 'ws', status: 'ok', cooldown_until: null }
+      } else {
+        out[name] = base
+      }
+    }
+    return out
   }
 
   private warnThrottled(key: string, message: string): void {
@@ -119,6 +163,7 @@ export class MarketPipeline {
       this.opportunities = []
       this.pairSpreads.clear()
       this.lastOppLogged.clear()
+      this.lastHaltReason = null
 
       await this.paper.runExclusive(() => {
         this.paper.reset()
@@ -153,6 +198,7 @@ export class MarketPipeline {
         }
       })
       await this.scanPool()
+      this.callbacks.onStateChange?.()
     })
   }
 
@@ -160,6 +206,7 @@ export class MarketPipeline {
     return this.opMutex.runExclusive(async () => {
       if (this.symbols.includes(canonical)) return false
       this.symbols.push(canonical)
+      this.wsManager.syncSymbols(this.symbols)
       const enabledExchanges = Object.keys(this.connectors).filter((ex) =>
         this.paper.isExchangeEnabled(ex),
       )
@@ -172,6 +219,7 @@ export class MarketPipeline {
         this.paper.seedSymbolBase(canonical)
       })
       await this.scanPool()
+      this.callbacks.onStateChange?.()
       return true
     })
   }
@@ -183,12 +231,14 @@ export class MarketPipeline {
     this.pool.delete(canonical)
     this.dropSymbol(canonical)
     this.paper.removeSymbolState(canonical)
+    this.wsManager.syncSymbols(this.symbols)
     const suffix = `:${canonical}`
     for (const key of this.bookCache.keys()) {
       if (key.endsWith(suffix)) {
         this.bookCache.delete(key)
       }
     }
+    this.callbacks.onStateChange?.()
     return true
   }
 
@@ -203,9 +253,19 @@ export class MarketPipeline {
     }
   }
 
-  start(): void {
+  start(options?: { skipInitialReset?: boolean }): void {
     if (this.running) return
     this.running = true
+    this.wsManager.start(this.symbols)
+
+    if (options?.skipInitialReset) {
+      // Restored persisted paper balances/history — probe ticks and resume polling without wiping state
+      void this.pollOnce().finally(() => {
+        this.scheduleNext()
+      })
+      return
+    }
+
     // Immediate seed + poll loop in background so HTTP server binds port 3000 right away
     const enabledExchanges = Object.keys(this.connectors).filter((ex) =>
       this.paper.isExchangeEnabled(ex),
@@ -219,6 +279,7 @@ export class MarketPipeline {
 
   stop(): void {
     this.running = false
+    this.wsManager.stop()
     if (this.timer) {
       clearTimeout(this.timer)
       this.timer = null
@@ -246,8 +307,18 @@ export class MarketPipeline {
       if (activeSymbols.length === 0) return
 
       const tasks: Promise<void>[] = []
+      const nowMs = Date.now()
       for (const [ex, conn] of Object.entries(this.connectors)) {
         if (!this.paper.isExchangeEnabled(ex)) continue
+        // Skip REST polling for exchanges actively delivering fresh WS ticks for all active symbols
+        if (this.wsManager.isWsLive(ex, nowMs)) {
+          const allFresh = activeSymbols.every((sym) => {
+            const t = this.pool.get(sym)?.get(ex)
+            return t !== undefined && nowMs - t.tsMs < Math.max(5_000, this.settings.poll_interval * 2500)
+          })
+          if (allFresh) continue
+        }
+
         if (typeof conn.getTickers === 'function') {
           tasks.push(
             conn
@@ -350,9 +421,15 @@ export class MarketPipeline {
   async scanPool(): Promise<void> {
     await this.scanMutex.runExclusive(async () => {
       const nowMs = Date.now()
+      // Settle any on-chain in-flight transfers whose confirmation ETA elapsed
+      const settled = await this.paper.runExclusive(() => this.paper.settleDueTransfers(nowMs))
+      let stateMutated = settled > 0
+
       const staleMs = this.settings.stale_after * 1000
       const scanNotional = this.scanNotional()
       const watchedSymbols = [...this.symbols]
+
+      const frameTicks: RecordedFrame['ticks'] = {}
 
       for (const symbol of watchedSymbols) {
         if (!this.symbols.includes(symbol)) continue
@@ -372,6 +449,8 @@ export class MarketPipeline {
           if (!this.paper.isExchangeEnabled(ex)) continue
           if (nowMs - tick.tsMs > staleMs) continue
           liveTicks[ex] = tick
+          if (!frameTicks[symbol]) frameTicks[symbol] = {}
+          frameTicks[symbol][ex] = { bid: tick.bid, ask: tick.ask, last: tick.last }
           books[ex] = this.synthBookFromTick(tick, scanNotional)
           fees[ex] = {
             maker: this.settings.maker_fees[ex] ?? 0.001,
@@ -447,10 +526,11 @@ export class MarketPipeline {
             const buyTick = liveTicks[res.buy_exchange]
             const sellTick = liveTicks[res.sell_exchange]
             if (buyTick && sellTick) {
-              await this.paper.execute(res, buyTick, sellTick, {
+              const filled = await this.paper.execute(res, buyTick, sellTick, {
                 buyBook: realBooks.get(res.buy_exchange),
                 sellBook: realBooks.get(res.sell_exchange),
               })
+              if (filled) stateMutated = true
             }
             const oppKey = `${res.buy_exchange}:${res.sell_exchange}:${res.symbol}`
             const prevOpp = this.lastOppLogged.get(oppKey)
@@ -467,9 +547,28 @@ export class MarketPipeline {
               }
               this.opportunities.unshift(res)
               if (this.opportunities.length > MAX_OPPS) this.opportunities.pop()
+              this.callbacks.onOpportunity?.(res)
+              stateMutated = true
             }
           }
         }
+      }
+
+      if (Object.keys(frameTicks).length > 0) {
+        this.callbacks.onFrame?.({ tsMs: nowMs, ticks: frameTicks })
+      }
+
+      const haltReason = this.paper.stopReason()
+      if (haltReason && haltReason !== this.lastHaltReason) {
+        this.lastHaltReason = haltReason
+        this.callbacks.onHalt?.(haltReason)
+        stateMutated = true
+      } else if (!haltReason) {
+        this.lastHaltReason = null
+      }
+
+      if (stateMutated) {
+        this.callbacks.onStateChange?.()
       }
     })
   }

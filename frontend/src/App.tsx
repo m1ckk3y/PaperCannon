@@ -1,27 +1,33 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { AnalyticsPanel } from './components/AnalyticsPanel.tsx'
 import { Header, type Theme } from './components/Header.tsx'
 import { HeroStrip } from './components/HeroStrip.tsx'
 import { OpportunitiesPanel } from './components/OpportunitiesPanel.tsx'
 import { PaperSidebar } from './components/PaperSidebar.tsx'
+import { ReplayPanel } from './components/ReplayPanel.tsx'
 import { SettingsDrawer } from './components/SettingsDrawer.tsx'
 import { TickersPanel } from './components/TickersPanel.tsx'
 import { TradesPanel } from './components/TradesPanel.tsx'
 import type { ArbState, Spread } from './types.ts'
 import { num, safeJson } from './utils/format.ts'
+import { playHaltAlert, playOpportunityAlert } from './utils/sound.ts'
 
 const DEFAULT_SYMBOLS = ['BTC/USDT', 'ETH/USDT', 'SOL/USDT']
 const EMPTY_LIST: string[] = []
 const EMPTY_OPPS: Spread[] = []
+
+type WorkbenchTab = 'trades' | 'opportunities' | 'analytics' | 'backtest'
 
 export default function App() {
   const [theme, setThemeState] = useState<Theme>(
     () => (document.documentElement.dataset.theme as Theme) ?? 'dark',
   )
   const [state, setState] = useState<ArbState | null>(null)
-  // Monotonic request counter: only the newest `/api/state` response wins.
   const stateSeq = useRef(0)
   const [connected, setConnected] = useState<boolean>(false)
+  const [streamMode, setStreamMode] = useState<'sse' | 'poll'>('sse')
   const [lastUpdate, setLastUpdate] = useState<Date | null>(null)
+  const [activeTab, setActiveTab] = useState<WorkbenchTab>('trades')
   const [symbolBusy, setSymbolBusy] = useState(false)
   const [symbolError, setSymbolError] = useState<string | null>(null)
   const [paperBusy, setPaperBusy] = useState(false)
@@ -29,6 +35,10 @@ export default function App() {
   const [toggleBusy, setToggleBusy] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const settingsBtnRef = useRef<HTMLButtonElement | null>(null)
+
+  // Track last alerted opportunity & halt state so sounds only fire on new events
+  const lastOppKeyRef = useRef<string | null>(null)
+  const lastHaltRef = useRef<string | null>(null)
 
   const toggleTheme = useCallback(() => {
     setThemeState((prev) => {
@@ -46,13 +56,39 @@ export default function App() {
   const openSettings = useCallback(() => setSettingsOpen(true), [])
   const closeSettings = useCallback(() => setSettingsOpen(false), [])
 
-  /* Poll the backend state sequentially (chained setTimeout prevents request pileup). */
+  const applyIncomingState = useCallback((data: ArbState) => {
+    setState(data)
+    setConnected(true)
+    setLastUpdate(new Date())
+
+    // Browser Web Audio alerts when enabled
+    if (data.alerts?.sound_enabled) {
+      const topOpp = data.opportunities[0]
+      if (topOpp) {
+        const oppKey = `${topOpp.ts ?? ''}:${topOpp.symbol}:${topOpp.buy_exchange}:${topOpp.sell_exchange}`
+        const minBps = data.alerts.min_bps !== null ? num(data.alerts.min_bps) : 0
+        if (lastOppKeyRef.current !== null && oppKey !== lastOppKeyRef.current && num(topOpp.net_bps) >= minBps) {
+          playOpportunityAlert()
+        }
+        lastOppKeyRef.current = oppKey
+      }
+      const halt = data.paper.halt_reason
+      if (data.alerts.alert_on_halt && halt && halt !== lastHaltRef.current) {
+        playHaltAlert()
+      }
+      lastHaltRef.current = halt
+    }
+  }, [])
+
+  /* Subscribe via Server-Sent Events (/api/stream) with automatic sequential polling fallback. */
   useEffect(() => {
     let cancelled = false
-    let timer: number | undefined
+    let es: EventSource | null = null
+    let pollTimer: number | undefined
     let activeController: AbortController | null = null
+    let sseErrors = 0
 
-    async function tick() {
+    async function pollTick() {
       const seq = ++stateSeq.current
       activeController = new AbortController()
       try {
@@ -60,26 +96,67 @@ export default function App() {
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         const data = await safeJson<ArbState>(res)
         if (cancelled || seq !== stateSeq.current || !data.paper) return
-        setState(data)
-        setConnected(true)
-        setLastUpdate(new Date())
+        applyIncomingState(data)
       } catch {
         if (!cancelled && seq === stateSeq.current) setConnected(false)
       } finally {
         activeController = null
         if (!cancelled) {
-          timer = window.setTimeout(tick, 1000)
+          pollTimer = window.setTimeout(pollTick, 1000)
         }
       }
     }
 
-    void tick()
+    function startPolling() {
+      if (cancelled || pollTimer !== undefined) return
+      setStreamMode('poll')
+      void pollTick()
+    }
+
+    if (typeof EventSource === 'function') {
+      try {
+        es = new EventSource('/api/stream')
+        es.onopen = () => {
+          if (cancelled) return
+          sseErrors = 0
+          setStreamMode('sse')
+          setConnected(true)
+        }
+        es.onmessage = (evt) => {
+          if (cancelled) return
+          try {
+            const data = JSON.parse(evt.data) as ArbState
+            if (!data.paper) return
+            stateSeq.current += 1
+            applyIncomingState(data)
+          } catch {
+            // Ignore malformed SSE frame
+          }
+        }
+        es.onerror = () => {
+          if (cancelled) return
+          sseErrors += 1
+          setConnected(false)
+          if (sseErrors >= 3 && es) {
+            es.close()
+            es = null
+            startPolling()
+          }
+        }
+      } catch {
+        startPolling()
+      }
+    } else {
+      startPolling()
+    }
+
     return () => {
       cancelled = true
+      es?.close()
       activeController?.abort()
-      if (timer !== undefined) window.clearTimeout(timer)
+      if (pollTimer !== undefined) window.clearTimeout(pollTimer)
     }
-  }, [])
+  }, [applyIncomingState])
 
   /** Force one immediate state refresh (used after mutations). */
   const refresh = useCallback(async () => {
@@ -89,13 +166,11 @@ export default function App() {
       if (!res.ok) return
       const data = await safeJson<ArbState>(res)
       if (seq !== stateSeq.current || !data.paper) return
-      setState(data)
-      setConnected(true)
-      setLastUpdate(new Date())
+      applyIncomingState(data)
     } catch {
       if (seq === stateSeq.current) setConnected(false)
     }
-  }, [])
+  }, [applyIncomingState])
 
   const addSymbol = useCallback(
     async (sym: string): Promise<boolean> => {
@@ -204,6 +279,7 @@ export default function App() {
   const disabledSymbols = state?.paper.disabled_symbols ?? EMPTY_LIST
   const disabledExchanges = state?.paper.disabled_exchanges ?? EMPTY_LIST
   const visibleOpportunities = state?.opportunities ?? EMPTY_OPPS
+  const trades = state?.paper.trades ?? []
 
   const bestOpp = useMemo(
     () =>
@@ -263,6 +339,7 @@ export default function App() {
             disabledExchanges={disabledExchanges}
             disabledSymbols={disabledSymbols}
             ticks={state?.ticks}
+            exchangeHealth={state?.exchange_health}
             bestBySymbol={bestBySymbol}
             toggleBusy={toggleBusy}
             symbolBusy={symbolBusy}
@@ -272,16 +349,102 @@ export default function App() {
             onRemoveSymbol={removeSymbol}
           />
 
-          <TradesPanel
-            trades={state?.paper.trades ?? []}
-            paperEnabled={state?.paper.enabled ?? false}
-          />
+          <div className="workbench-tabs" role="tablist" aria-label="Workspace views">
+            <button
+              type="button"
+              role="tab"
+              id="tab-trades"
+              aria-selected={activeTab === 'trades'}
+              aria-controls="panel-trades"
+              className={`workbench-tab${activeTab === 'trades' ? ' workbench-tab--active' : ''}`}
+              onClick={() => setActiveTab('trades')}
+            >
+              Trades
+              <span className="workbench-tab__count num">{trades.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="tab-opportunities"
+              aria-selected={activeTab === 'opportunities'}
+              aria-controls="panel-opportunities"
+              className={`workbench-tab${activeTab === 'opportunities' ? ' workbench-tab--active' : ''}`}
+              onClick={() => setActiveTab('opportunities')}
+            >
+              Opportunities
+              <span className="workbench-tab__count num">{visibleOpportunities.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="tab-analytics"
+              aria-selected={activeTab === 'analytics'}
+              aria-controls="panel-analytics"
+              className={`workbench-tab${activeTab === 'analytics' ? ' workbench-tab--active' : ''}`}
+              onClick={() => setActiveTab('analytics')}
+            >
+              Analytics
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="tab-backtest"
+              aria-selected={activeTab === 'backtest'}
+              aria-controls="panel-backtest"
+              className={`workbench-tab${activeTab === 'backtest' ? ' workbench-tab--active' : ''}`}
+              onClick={() => setActiveTab('backtest')}
+            >
+              Backtest
+              {state?.recording?.active && <span className="rec-dot" aria-label="Recording live" />}
+            </button>
+          </div>
 
-          <OpportunitiesPanel
-            opportunities={visibleOpportunities}
-            thresholdBps={state?.threshold_bps ?? null}
-            hasState={Boolean(state)}
-          />
+          {activeTab === 'trades' && (
+            <div role="tabpanel" id="panel-trades" aria-labelledby="tab-trades" className="workbench-panel">
+              <TradesPanel trades={trades} paperEnabled={state?.paper.enabled ?? false} />
+            </div>
+          )}
+
+          {activeTab === 'opportunities' && (
+            <div
+              role="tabpanel"
+              id="panel-opportunities"
+              aria-labelledby="tab-opportunities"
+              className="workbench-panel"
+            >
+              <OpportunitiesPanel
+                opportunities={visibleOpportunities}
+                thresholdBps={state?.threshold_bps ?? null}
+                hasState={Boolean(state)}
+              />
+            </div>
+          )}
+
+          {activeTab === 'analytics' && (
+            <div
+              role="tabpanel"
+              id="panel-analytics"
+              aria-labelledby="tab-analytics"
+              className="workbench-panel"
+            >
+              <AnalyticsPanel analytics={state?.paper.analytics} />
+            </div>
+          )}
+
+          {activeTab === 'backtest' && (
+            <div
+              role="tabpanel"
+              id="panel-backtest"
+              aria-labelledby="tab-backtest"
+              className="workbench-panel"
+            >
+              <ReplayPanel
+                presets={state?.presets ?? []}
+                recordingStatus={state?.recording}
+                onRefreshState={refresh}
+              />
+            </div>
+          )}
         </main>
 
         <PaperSidebar
@@ -307,7 +470,7 @@ export default function App() {
       <footer className="footer">
         <span className={`conn ${connected ? 'conn--ok' : 'conn--down'}`}>
           <span className="conn__dot" aria-hidden="true" />
-          {connected ? 'live' : 'offline'}
+          {connected ? `live · ${streamMode}` : 'offline'}
         </span>
       </footer>
     </div>

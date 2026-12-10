@@ -1,5 +1,5 @@
 import { parseSymbol, toExchangeSymbol } from './symbols.ts'
-import type { ExchangeConnector, OrderBook, OrderBookLevel, Tick } from './types.ts'
+import type { ExchangeConnector, OrderBook, OrderBookLevel, Tick, VenueHealth } from './types.ts'
 
 const BROWSER_UA =
   'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
@@ -46,30 +46,67 @@ export function isTransientNetworkError(err: unknown): boolean {
   return false
 }
 
-/** Per-venue backoff tracker for hard blocks (403/Cloudflare) and transient timeouts/5xx. */
+/** Per-venue backoff and health telemetry tracker for hard blocks and transient timeouts/5xx. */
 export class VenueBackoff {
   private blockedUntil = 0
+  private hardBlockedUntil = 0
   private transientFailures = 0
+  private lastOkMs: number | null = null
+  private latencyEmaMs: number | null = null
+  private lastErrorMsg: string | null = null
 
   isBlocked(now = Date.now()): boolean {
     return now < this.blockedUntil
   }
 
-  recordSuccess(): void {
+  recordSuccess(latencyMs?: number, now = Date.now()): void {
     this.transientFailures = 0
     this.blockedUntil = 0
+    this.hardBlockedUntil = 0
+    this.lastOkMs = now
+    this.lastErrorMsg = null
+    if (latencyMs !== undefined && Number.isFinite(latencyMs) && latencyMs >= 0) {
+      this.latencyEmaMs =
+        this.latencyEmaMs === null
+          ? Math.round(latencyMs)
+          : Math.round(this.latencyEmaMs * 0.7 + latencyMs * 0.3)
+    }
   }
 
-  recordHardBlock(now = Date.now(), ttlMs = BLOCKED_TTL_MS): void {
-    this.blockedUntil = Math.max(this.blockedUntil, now + ttlMs)
+  recordHardBlock(now = Date.now(), ttlMs = BLOCKED_TTL_MS, reason?: string): void {
+    const until = now + ttlMs
+    this.blockedUntil = Math.max(this.blockedUntil, until)
+    this.hardBlockedUntil = Math.max(this.hardBlockedUntil, until)
+    this.lastErrorMsg = reason ?? 'temporarily blocked'
   }
 
-  recordTransientFailure(now = Date.now()): void {
+  recordTransientFailure(now = Date.now(), reason?: string): void {
     this.transientFailures += 1
+    if (reason) this.lastErrorMsg = reason
     if (this.transientFailures >= 2) {
       const exp = Math.min(4, this.transientFailures - 2)
       const delay = Math.min(TRANSIENT_BACKOFF_MAX_MS, TRANSIENT_BACKOFF_BASE_MS * 2 ** exp)
       this.blockedUntil = Math.max(this.blockedUntil, now + delay)
+    }
+  }
+
+  toHealth(exchange: string, now = Date.now()): VenueHealth {
+    let status: VenueHealth['status'] = 'ok'
+    if (now < this.hardBlockedUntil) {
+      status = 'blocked'
+    } else if (now < this.blockedUntil) {
+      status = 'cooldown'
+    } else if (this.transientFailures > 0) {
+      status = 'degraded'
+    }
+    return {
+      exchange,
+      status,
+      transport: 'rest',
+      latency_ms: this.latencyEmaMs,
+      last_ok_ts: this.lastOkMs !== null ? new Date(this.lastOkMs).toISOString() : null,
+      cooldown_until: now < this.blockedUntil ? new Date(this.blockedUntil).toISOString() : null,
+      last_error: this.lastErrorMsg,
     }
   }
 }
@@ -82,15 +119,16 @@ async function runWithBackoff<T>(
   if (backoff.isBlocked()) {
     throw new VenueUnavailableError(`${venue} temporarily in cooldown`)
   }
+  const startMs = Date.now()
   try {
     const result = await fn()
-    backoff.recordSuccess()
+    backoff.recordSuccess(Date.now() - startMs)
     return result
   } catch (err) {
     if (err instanceof VenueUnavailableError) throw err
     if (isTransientNetworkError(err)) {
-      backoff.recordTransientFailure()
       const msg = err instanceof Error ? err.message : String(err)
+      backoff.recordTransientFailure(Date.now(), msg)
       throw new VenueUnavailableError(`${venue} transient error: ${msg}`)
     }
     throw err
@@ -319,6 +357,10 @@ class KrakenConnector implements ExchangeConnector {
   private missing = new MissingCache()
   private backoff = new VenueBackoff()
 
+  getHealth(): VenueHealth {
+    return this.backoff.toHealth(this.name)
+  }
+
   async getTickers(symbols: string[]): Promise<Tick[]> {
     const valid = symbols.filter((s) => !this.missing.has(toExchangeSymbol(s, this.name)))
     if (valid.length === 0) return []
@@ -422,6 +464,10 @@ class GateConnector implements ExchangeConnector {
   private missing = new MissingCache()
   private backoff = new VenueBackoff()
 
+  getHealth(): VenueHealth {
+    return this.backoff.toHealth(this.name)
+  }
+
   async getTickers(symbols: string[]): Promise<Tick[]> {
     const valid = symbols.filter((s) => !this.missing.has(toExchangeSymbol(s, this.name)))
     if (valid.length === 0) return []
@@ -501,6 +547,10 @@ class LBankConnector implements ExchangeConnector {
   private missing = new MissingCache()
   private backoff = new VenueBackoff()
 
+  getHealth(): VenueHealth {
+    return this.backoff.toHealth(this.name)
+  }
+
   async getTicker(symbol: string): Promise<Tick> {
     const book = await this.getOrderbook(symbol, 1)
     if (book.bids.length === 0 || book.asks.length === 0) {
@@ -565,6 +615,10 @@ class BigOneConnector implements ExchangeConnector {
   readonly name = 'bigone'
   private missing = new MissingCache()
   private backoff = new VenueBackoff()
+
+  getHealth(): VenueHealth {
+    return this.backoff.toHealth(this.name)
+  }
 
   async getTickers(symbols: string[]): Promise<Tick[]> {
     const valid = symbols.filter((s) => !this.missing.has(toExchangeSymbol(s, this.name)))
@@ -662,6 +716,10 @@ class SafeTradeConnector implements ExchangeConnector {
   private backoff = new VenueBackoff()
   private missing = new MissingCache()
 
+  getHealth(): VenueHealth {
+    return this.backoff.toHealth(this.name)
+  }
+
   async getTicker(symbol: string): Promise<Tick> {
     const market = toExchangeSymbol(symbol, this.name)
     if (this.missing.has(market)) {
@@ -727,6 +785,10 @@ class BybitConnector implements ExchangeConnector {
   readonly name = 'bybit'
   private backoff = new VenueBackoff()
   private missing = new MissingCache()
+
+  getHealth(): VenueHealth {
+    return this.backoff.toHealth(this.name)
+  }
 
   async getTickers(symbols: string[]): Promise<Tick[]> {
     const valid = symbols.filter((s) => !this.missing.has(toExchangeSymbol(s, this.name)))

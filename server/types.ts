@@ -67,6 +67,71 @@ export interface TransferRecord {
   amount: number
   fee: number
   network: string | null
+  status?: 'settled' | 'in_flight'
+  ts?: string
+  eta_ts?: string | null
+  confirm_sec?: number
+}
+
+export interface PendingTransfer {
+  id: number
+  asset: string
+  from_exchange: string
+  to_exchange: string
+  amount: number
+  fee: number
+  network: string | null
+  startedMs: number
+  arriveAtMs: number
+  confirmSec: number
+}
+
+export interface EquityPoint {
+  ts: string
+  gross_pnl: number
+  net_pnl: number
+  drawdown: number
+}
+
+export interface SymbolAnalytics {
+  symbol: string
+  trades: number
+  wins: number
+  gross_pnl: number
+  volume_quote: number
+  avg_net_bps: number
+}
+
+export interface RouteAnalytics {
+  route: string
+  trades: number
+  wins: number
+  gross_pnl: number
+  avg_net_bps: number
+}
+
+export interface PaperAnalytics {
+  trade_count: number
+  win_count: number
+  win_rate: number
+  avg_net_bps: number
+  total_volume_quote: number
+  max_drawdown: number
+  latency_missed_fills: number
+  in_flight_count: number
+  equity_curve: EquityPoint[]
+  by_symbol: SymbolAnalytics[]
+  by_route: RouteAnalytics[]
+}
+
+export interface VenueHealth {
+  exchange: string
+  status: 'ok' | 'degraded' | 'cooldown' | 'blocked'
+  transport: 'ws' | 'rest'
+  latency_ms: number | null
+  last_ok_ts: string | null
+  cooldown_until: string | null
+  last_error: string | null
 }
 
 export interface NetworkInfo {
@@ -82,11 +147,19 @@ export interface PresetRecord {
   is_active: boolean
 }
 
+export interface AlertConfig {
+  min_bps: number | null
+  sound_enabled: boolean
+  alert_on_halt: boolean
+  webhook_url: string
+}
+
 export interface ExchangeConnector {
   readonly name: string
   getTicker(symbol: string): Promise<Tick>
   getTickers?(symbols: string[]): Promise<Tick[]>
   getOrderbook(symbol: string, depth?: number): Promise<OrderBook>
+  getHealth?(): VenueHealth
 }
 
 export interface RuntimeSettings {
@@ -97,6 +170,7 @@ export interface RuntimeSettings {
   round_trip_spread: boolean
   spread_decay_per_second: number
   execution_latency_ms: number
+  simulate_latency_recheck: boolean
   poll_interval: number
   stale_after: number
   stale_max_penalty: number
@@ -116,6 +190,45 @@ export interface RuntimeSettings {
   paper_min_trade_quote: number
   paper_liquidity_depth: number
   paper_auto_rebalance: boolean
+  transfer_delay_enabled: boolean
+  transfer_delay_scale: number
   maker_fees: Record<string, number>
   taker_fees: Record<string, number>
+}
+
+export interface RecordedFrame {
+  tsMs: number
+  ticks: Record<string, Record<string, { bid: number; ask: number; last: number | null }>>
+}
+
+export interface ReplayRecordingMeta {
+  id: string
+  name: string
+  created_at: string
+  symbols: string[]
+  frame_count: number
+  builtin: boolean
+}
+
+export interface ReplayRecording extends ReplayRecordingMeta {
+  frames: RecordedFrame[]
+}
+
+export interface ReplayRunResult {
+  recording_id: string
+  recording_name: string
+  preset_name: string | null
+  frames_processed: number
+  trades_count: number
+  win_rate: number
+  gross_pnl: number
+  rebalance_cost: number
+  net_pnl: number
+  max_drawdown: number
+  avg_net_bps: number
+  total_volume_quote: number
+  transfers_count: number
+  equity_curve: EquityPoint[]
+  by_symbol: SymbolAnalytics[]
+  by_route: RouteAnalytics[]
 }

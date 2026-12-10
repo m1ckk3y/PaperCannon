@@ -1,5 +1,5 @@
 import { memo, useState } from 'react'
-import type { TickSnapshot } from '../types.ts'
+import type { TickSnapshot, VenueHealth } from '../types.ts'
 import { bpsStr, exchangeLabel } from '../utils/format.ts'
 import { ExchangeBadge, PriceCell, SectionHeading } from './Common.tsx'
 
@@ -9,6 +9,7 @@ interface TickersPanelProps {
   disabledExchanges: string[]
   disabledSymbols: string[]
   ticks: Record<string, Record<string, TickSnapshot>> | undefined
+  exchangeHealth: Record<string, VenueHealth> | undefined
   bestBySymbol: Record<string, { spread: number; leg: string }>
   toggleBusy: boolean
   symbolBusy: boolean
@@ -18,12 +19,25 @@ interface TickersPanelProps {
   onRemoveSymbol: (symbol: string) => void
 }
 
+function formatHealthTooltip(exchange: string, h: VenueHealth | undefined): string {
+  if (!h) return `${exchangeLabel(exchange)}: connecting`
+  const parts = [
+    `${exchangeLabel(exchange)}: ${h.status.toUpperCase()}`,
+    `feed: ${h.transport.toUpperCase()}`,
+  ]
+  if (h.latency_ms !== null) parts.push(`latency: ${h.latency_ms}ms`)
+  if (h.cooldown_until) parts.push(`cooldown until ${h.cooldown_until.slice(11, 19)} UTC`)
+  if (h.last_error) parts.push(`note: ${h.last_error}`)
+  return parts.join(' · ')
+}
+
 export const TickersPanel = memo(function TickersPanel({
   exchanges,
   symbols,
   disabledExchanges,
   disabledSymbols,
   ticks,
+  exchangeHealth,
   bestBySymbol,
   toggleBusy,
   symbolBusy,
@@ -55,10 +69,28 @@ export const TickersPanel = memo(function TickersPanel({
               <th>Pair</th>
               {exchanges.map((e) => {
                 const on = !disabledExchanges.includes(e)
+                const h = exchangeHealth?.[e]
+                const status = h?.status ?? 'ok'
+                const dotCls =
+                  status === 'ok'
+                    ? 'health-dot--ok'
+                    : status === 'blocked'
+                      ? 'health-dot--blocked'
+                      : 'health-dot--warn'
                 return (
                   <th key={e} className="data-table__ex">
                     <div className="ex-head">
+                      <span
+                        className={`health-dot ${dotCls}`}
+                        title={formatHealthTooltip(e, h)}
+                        aria-label={formatHealthTooltip(e, h)}
+                      />
                       <ExchangeBadge name={e} />
+                      {h?.transport === 'ws' && (
+                        <span className="ws-tag" title="Live WebSocket ticker stream">
+                          WS
+                        </span>
+                      )}
                       <button
                         type="button"
                         className={`trade-toggle${on ? ' trade-toggle--on' : ''}`}

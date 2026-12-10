@@ -1,4 +1,4 @@
-// Types mirroring the backend `/api/state` response.
+// Types mirroring the backend `/api/state` and `/api/replay/*` responses.
 
 export interface TickSnapshot {
   bid: string
@@ -48,10 +48,117 @@ export interface PaperTrade {
   ts: string
 }
 
+export interface EquityPoint {
+  ts: string
+  gross_pnl: number
+  net_pnl: number
+  drawdown: number
+}
+
+export interface SymbolAnalytics {
+  symbol: string
+  trades: number
+  wins: number
+  gross_pnl: number
+  volume_quote: number
+  avg_net_bps: number
+}
+
+export interface RouteAnalytics {
+  route: string
+  trades: number
+  wins: number
+  gross_pnl: number
+  avg_net_bps: number
+}
+
+export interface PaperAnalytics {
+  trade_count: number
+  win_count: number
+  win_rate: number
+  avg_net_bps: number
+  total_volume_quote: number
+  max_drawdown: number
+  latency_missed_fills: number
+  in_flight_count: number
+  equity_curve: EquityPoint[]
+  by_symbol: SymbolAnalytics[]
+  by_route: RouteAnalytics[]
+}
+
+export interface VenueHealth {
+  exchange: string
+  status: 'ok' | 'degraded' | 'cooldown' | 'blocked'
+  transport: 'ws' | 'rest'
+  latency_ms: number | null
+  last_ok_ts: string | null
+  cooldown_until: string | null
+  last_error: string | null
+}
+
+export interface AlertState {
+  min_bps: string | null
+  sound_enabled: boolean
+  alert_on_halt: boolean
+  webhook_configured: boolean
+}
+
+export interface RecordingStatus {
+  active: boolean
+  name: string
+  frame_count: number
+  started_at: string | null
+}
+
+export interface ReplayRecordingMeta {
+  id: string
+  name: string
+  created_at: string
+  symbols: string[]
+  frame_count: number
+  builtin: boolean
+}
+
+export interface ReplayRunResult {
+  recording_id: string
+  recording_name: string
+  preset_name: string | null
+  frames_processed: number
+  trades_count: number
+  win_rate: number
+  gross_pnl: number
+  rebalance_cost: number
+  net_pnl: number
+  max_drawdown: number
+  avg_net_bps: number
+  total_volume_quote: number
+  transfers_count: number
+  equity_curve: EquityPoint[]
+  by_symbol: SymbolAnalytics[]
+  by_route: RouteAnalytics[]
+}
+
+export interface PaperTransfer {
+  id?: number
+  asset: string
+  from_exchange: string
+  to_exchange: string
+  amount: string
+  fee: string
+  /** Network the transfer rode ("polygon", "trc20", …); null if unknown. */
+  network: string | null
+  status?: 'settled' | 'in_flight'
+  ts?: string | null
+  eta_ts?: string | null
+  confirm_sec?: number
+}
+
 export interface PaperState {
   enabled: boolean
   trades: PaperTrade[]
   balances: Record<string, Record<string, string>>
+  in_flight?: Record<string, Record<string, string>>
+  analytics?: PaperAnalytics
   rebalance: Record<string, string[]>
   min_fraction: string
   notional: string
@@ -81,16 +188,7 @@ export interface PaperState {
   disabled_symbols: string[]
   /** Venues switched off for trading. */
   disabled_exchanges: string[]
-  transfers: {
-    id?: number
-    asset: string
-    from_exchange: string
-    to_exchange: string
-    amount: string
-    fee: string
-    /** Network the transfer rode ("polygon", "trc20", …); null if unknown. */
-    network: string | null
-  }[]
+  transfers: PaperTransfer[]
   rebalance_cost_bps: string
   buffer_trades: string
   target_trades: string
@@ -105,6 +203,10 @@ export interface PaperState {
   orderbook_depth: number
   poll_interval: number
   stale_after: number
+  execution_latency_ms?: number
+  simulate_latency_recheck?: boolean
+  transfer_delay_enabled?: boolean
+  transfer_delay_scale?: string
   maker_fees: Record<string, string>
   taker_fees: Record<string, string>
   effective_threshold_bps: string | null
@@ -126,6 +228,9 @@ export interface ArbState {
   ticks: Record<string, Record<string, TickSnapshot>>
   spreads: Record<string, Spread[]>
   opportunities: Spread[]
+  exchange_health?: Record<string, VenueHealth>
+  recording?: RecordingStatus
+  alerts?: AlertState
   presets: Preset[]
   paper: PaperState
 }

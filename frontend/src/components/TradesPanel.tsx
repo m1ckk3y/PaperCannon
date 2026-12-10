@@ -1,4 +1,4 @@
-import { memo } from 'react'
+import { memo, useMemo, useState } from 'react'
 import type { PaperTrade } from '../types.ts'
 import { fmt, formatTime, num } from '../utils/format.ts'
 import { ExchangeBadge, SectionHeading } from './Common.tsx'
@@ -12,19 +12,71 @@ export const TradesPanel = memo(function TradesPanel({
   trades,
   paperEnabled,
 }: TradesPanelProps) {
+  const [query, setQuery] = useState('')
+  const [onlyProfitable, setOnlyProfitable] = useState(false)
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    return trades.filter((t) => {
+      if (onlyProfitable && num(t.pnl) <= 0) return false
+      if (!q) return true
+      return (
+        t.symbol.toLowerCase().includes(q) ||
+        t.buy_exchange.toLowerCase().includes(q) ||
+        t.sell_exchange.toLowerCase().includes(q)
+      )
+    })
+  }, [trades, query, onlyProfitable])
+
   return (
     <section className="panel panel--grow">
       <SectionHeading
         title="Trades log"
         right={
-          trades.length ? (
-            <span className="panel__count">
-              {Math.min(25, trades.length)} of {trades.length}
-            </span>
-          ) : null
+          <div className="heading-actions">
+            {trades.length > 0 && (
+              <span className="panel__count">
+                {Math.min(50, filtered.length)} of {trades.length}
+              </span>
+            )}
+            <a
+              className="export-link"
+              href="/api/export?dataset=trades&format=csv"
+              download="papercannon-trades.csv"
+            >
+              CSV
+            </a>
+            <a
+              className="export-link"
+              href="/api/export?dataset=trades&format=json"
+              download="papercannon-trades.json"
+            >
+              JSON
+            </a>
+          </div>
         }
       />
-      {trades.length ? (
+
+      <div className="filter-bar">
+        <input
+          type="text"
+          className="filter-bar__input mono"
+          placeholder="Filter pair or exchange…"
+          aria-label="Filter trades"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+        />
+        <label className="filter-bar__check">
+          <input
+            type="checkbox"
+            checked={onlyProfitable}
+            onChange={(e) => setOnlyProfitable(e.target.checked)}
+          />
+          <span>Profitable only</span>
+        </label>
+      </div>
+
+      {filtered.length ? (
         <div className="table-wrap table-wrap--scroll">
           <table className="data-table">
             <thead>
@@ -39,7 +91,7 @@ export const TradesPanel = memo(function TradesPanel({
               </tr>
             </thead>
             <tbody>
-              {trades.slice(0, 25).map((t, idx) => (
+              {filtered.slice(0, 50).map((t, idx) => (
                 <tr key={`${t.ts}-${t.symbol}-${t.buy_exchange}-${t.sell_exchange}-${idx}`}>
                   <td className="data-table__pair mono">{t.symbol}</td>
                   <td className="data-table__num num">{fmt(num(t.amount), 4)}</td>
@@ -68,9 +120,11 @@ export const TradesPanel = memo(function TradesPanel({
         </div>
       ) : (
         <div className="panel__empty">
-          {paperEnabled
-            ? 'No trades executed yet — waiting for a spread above threshold.'
-            : 'Paper engine is paused.'}
+          {trades.length > 0
+            ? 'No trades match the current filter.'
+            : paperEnabled
+              ? 'No trades executed yet — waiting for a spread above threshold.'
+              : 'Paper engine is paused.'}
         </div>
       )}
     </section>

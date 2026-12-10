@@ -253,6 +253,37 @@ export function normalizeNetwork(raw: string): string {
   return ALIAS_LOOKUP.get(cleaned) ?? cleaned
 }
 
+/** Typical confirmation times (seconds) for on-chain deposit/withdrawal simulation. */
+export const NETWORK_CONFIRM_SECONDS: Record<string, number> = {
+  xrp: 10,
+  sol: 15,
+  aptos: 15,
+  near: 15,
+  ton: 20,
+  avaxc: 20,
+  arbitrum: 30,
+  optimism: 30,
+  base: 30,
+  mantle: 30,
+  hyperevm: 20,
+  monad: 20,
+  celo: 25,
+  klay: 20,
+  plasma: 25,
+  polygon: 45,
+  bep20: 45,
+  trc20: 90,
+  erc20: 180,
+  doge: 180,
+  pearl: 120,
+  btc: 600,
+}
+
+export function estimateNetworkConfirmSeconds(network: string | null): number {
+  if (!network) return 60
+  return NETWORK_CONFIRM_SECONDS[normalizeNetwork(network)] ?? 60
+}
+
 function envNum(name: string, fallback: number): number {
   const raw = process.env[name]
   if (!raw) return fallback
@@ -277,6 +308,7 @@ export function createDefaultSettings(): RuntimeSettings {
     round_trip_spread: true,
     spread_decay_per_second: 0,
     execution_latency_ms: 0,
+    simulate_latency_recheck: false,
     poll_interval: envNum('ARBITRAGE_POLL_INTERVAL', 2),
     stale_after: 15,
     stale_max_penalty: 0.0015,
@@ -296,6 +328,8 @@ export function createDefaultSettings(): RuntimeSettings {
     paper_min_trade_quote: 50,
     paper_liquidity_depth: 20,
     paper_auto_rebalance: true,
+    transfer_delay_enabled: false,
+    transfer_delay_scale: 1,
     maker_fees,
     taker_fees,
   }

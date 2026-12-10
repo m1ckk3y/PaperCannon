@@ -118,12 +118,20 @@ export const PaperSidebar = memo(function PaperSidebar({
                   <td className="data-table__pair mono">{asset}</td>
                   {exchanges.map((ex) => {
                     const v = paper?.balances?.[ex]?.[asset]
+                    const inflight = num(paper?.in_flight?.[ex]?.[asset] ?? '0')
                     return (
                       <td key={ex} className="data-table__num num">
                         {v === undefined ? (
                           <span className="tk-cell--empty">—</span>
                         ) : (
-                          <span className={num(v) > 0 ? '' : 'muted'}>{fmt(num(v), 4)}</span>
+                          <>
+                            <span className={num(v) > 0 ? '' : 'muted'}>{fmt(num(v), 4)}</span>
+                            {inflight > 0 && (
+                              <div className="inflight-sub" title="Incoming on-chain transfer in flight">
+                                +{fmt(inflight, 2)}
+                              </div>
+                            )}
+                          </>
                         )}
                       </td>
                     )
@@ -226,7 +234,27 @@ export const PaperSidebar = memo(function PaperSidebar({
       {/* Rebalance moves */}
       {paper && (
         <section className="panel panel--grow">
-          <SectionHeading title="Rebalance moves" />
+          <SectionHeading
+            title="Rebalance moves"
+            right={
+              <div className="heading-actions">
+                <a
+                  className="export-link"
+                  href="/api/export?dataset=transfers&format=csv"
+                  download="papercannon-transfers.csv"
+                >
+                  CSV
+                </a>
+                <a
+                  className="export-link"
+                  href="/api/export?dataset=transfers&format=json"
+                  download="papercannon-transfers.json"
+                >
+                  JSON
+                </a>
+              </div>
+            }
+          />
 
           <form className="paper-transfer paper-transfer--panel" onSubmit={handleTransferSubmit}>
             <select
@@ -314,7 +342,17 @@ export const PaperSidebar = memo(function PaperSidebar({
                     <tr
                       key={t.id ?? `${idx}-${t.asset}-${t.from_exchange}-${t.to_exchange}-${t.amount}`}
                     >
-                      <td className="mono">{t.asset}</td>
+                      <td className="mono">
+                        {t.asset}
+                        {t.status === 'in_flight' && (
+                          <span
+                            className="status-tag status-tag--flight"
+                            title={t.eta_ts ? `ETA ${t.eta_ts.slice(11, 19)} UTC` : 'Confirming on chain'}
+                          >
+                            {t.confirm_sec ? `${t.confirm_sec}s` : 'pending'}
+                          </span>
+                        )}
+                      </td>
                       <td>
                         <ExchangeBadge name={t.from_exchange} />
                       </td>
