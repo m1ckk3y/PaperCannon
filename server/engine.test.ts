@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import type { AddressInfo } from 'node:net'
 import { createApiApp, parseFiniteNum } from '../server.ts'
 import { createDefaultSettings } from './config.ts'
+import { isTransientNetworkError, VenueBackoff } from './exchanges.ts'
 import { filterOutlierPrices, PaperEngine } from './paper.ts'
 import { MarketPipeline } from './scanner.ts'
 import { computeSpread, crossingSpreads, estimateSlippage, THIN_BOOK_SLIPPAGE } from './spread.ts'
@@ -420,3 +421,51 @@ test('API security, strict input validation, prototype-pollution guard, and JSON
     await new Promise<void>((resolve) => server.close(() => resolve()))
   }
 })
+
+test('transient timeout errors trigger VenueBackoff and are handled silently by MarketPipeline', async () => {
+  const timeoutErr = new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+  assert.equal(isTransientNetworkError(timeoutErr), true)
+  assert.equal(isTransientNetworkError(new TypeError('fetch failed')), true)
+  assert.equal(isTransientNetworkError(new Error('invalid JSON schema')), false)
+
+  const backoff = new VenueBackoff()
+  const t0 = 1_000_000
+  assert.equal(backoff.isBlocked(t0), false)
+  // First isolated failure does not block
+  backoff.recordTransientFailure(t0)
+  assert.equal(backoff.isBlocked(t0 + 1), false)
+  // Second failure triggers 10s cooldown
+  backoff.recordTransientFailure(t0)
+  assert.equal(backoff.isBlocked(t0 + 5_000), true)
+  assert.equal(backoff.isBlocked(t0 + 10_001), false)
+  // Success clears backoff state
+  backoff.recordSuccess()
+  assert.equal(backoff.isBlocked(t0 + 1), false)
+
+  // MarketPipeline must not emit console.warn on upstream timeout errors
+  const settings = createDefaultSettings()
+  settings.symbols = ['BTC/USDT']
+  const paper = new PaperEngine(settings)
+  const warnings: string[] = []
+  const origWarn = console.warn
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(' '))
+  }
+  try {
+    const flakyConnector: ExchangeConnector = {
+      name: 'lbank',
+      getTicker: async () => {
+        throw timeoutErr
+      },
+      getOrderbook: async () => {
+        throw timeoutErr
+      },
+    }
+    const pipeline = new MarketPipeline(settings, { lbank: flakyConnector }, paper)
+    await pipeline.pollOnce()
+    assert.equal(warnings.length, 0)
+  } finally {
+    console.warn = origWarn
+  }
+})
+

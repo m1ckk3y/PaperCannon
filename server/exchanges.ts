@@ -7,7 +7,9 @@ const BROWSER_UA =
 const MISSING_TTL_MS = 30 * 60 * 1000
 const MAX_MISSING_ENTRIES = 256
 const BLOCKED_TTL_MS = 5 * 60 * 1000
-const DEFAULT_TIMEOUT_MS = 3500
+const DEFAULT_TIMEOUT_MS = 6500
+const TRANSIENT_BACKOFF_BASE_MS = 10_000
+const TRANSIENT_BACKOFF_MAX_MS = 60_000
 
 export class VenueUnavailableError extends Error {
   constructor(message: string) {
@@ -24,6 +26,74 @@ class ExchangeFetchError extends Error {
   ) {
     super(message)
     this.name = 'ExchangeFetchError'
+  }
+}
+
+const TRANSIENT_MSG_RE =
+  /aborted due to timeout|timed out|timeout|fetch failed|econnreset|etimedout|econnrefused|eai_again|enotfound|socket|und_err_/i
+
+/** Identifies transient upstream network/rate-limit failures (timeouts, 429, 5xx, resets). */
+export function isTransientNetworkError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  if (err instanceof ExchangeFetchError) {
+    return err.status === 429 || (err.status !== undefined && err.status >= 500)
+  }
+  const e = err as { name?: unknown; message?: unknown; code?: unknown; cause?: unknown }
+  if (e.name === 'TimeoutError' || e.name === 'AbortError') return true
+  if (typeof e.code === 'string' && TRANSIENT_MSG_RE.test(e.code)) return true
+  if (typeof e.message === 'string' && TRANSIENT_MSG_RE.test(e.message)) return true
+  if (e.cause && e.cause !== err && isTransientNetworkError(e.cause)) return true
+  return false
+}
+
+/** Per-venue backoff tracker for hard blocks (403/Cloudflare) and transient timeouts/5xx. */
+export class VenueBackoff {
+  private blockedUntil = 0
+  private transientFailures = 0
+
+  isBlocked(now = Date.now()): boolean {
+    return now < this.blockedUntil
+  }
+
+  recordSuccess(): void {
+    this.transientFailures = 0
+    this.blockedUntil = 0
+  }
+
+  recordHardBlock(now = Date.now(), ttlMs = BLOCKED_TTL_MS): void {
+    this.blockedUntil = Math.max(this.blockedUntil, now + ttlMs)
+  }
+
+  recordTransientFailure(now = Date.now()): void {
+    this.transientFailures += 1
+    if (this.transientFailures >= 2) {
+      const exp = Math.min(4, this.transientFailures - 2)
+      const delay = Math.min(TRANSIENT_BACKOFF_MAX_MS, TRANSIENT_BACKOFF_BASE_MS * 2 ** exp)
+      this.blockedUntil = Math.max(this.blockedUntil, now + delay)
+    }
+  }
+}
+
+async function runWithBackoff<T>(
+  venue: string,
+  backoff: VenueBackoff,
+  fn: () => Promise<T>,
+): Promise<T> {
+  if (backoff.isBlocked()) {
+    throw new VenueUnavailableError(`${venue} temporarily in cooldown`)
+  }
+  try {
+    const result = await fn()
+    backoff.recordSuccess()
+    return result
+  } catch (err) {
+    if (err instanceof VenueUnavailableError) throw err
+    if (isTransientNetworkError(err)) {
+      backoff.recordTransientFailure()
+      const msg = err instanceof Error ? err.message : String(err)
+      throw new VenueUnavailableError(`${venue} transient error: ${msg}`)
+    }
+    throw err
   }
 }
 
@@ -95,42 +165,46 @@ class MissingCache {
 class KrakenConnector implements ExchangeConnector {
   readonly name = 'kraken'
   private missing = new MissingCache()
+  private backoff = new VenueBackoff()
 
   async getTickers(symbols: string[]): Promise<Tick[]> {
     const valid = symbols.filter((s) => !this.missing.has(toExchangeSymbol(s, this.name)))
     if (valid.length === 0) return []
     const pairs = valid.map((s) => toExchangeSymbol(s, this.name))
     try {
-      const { data } = await fetchJson(
-        `https://api.kraken.com/0/public/Ticker?pair=${encodeURIComponent(pairs.join(','))}`,
-      )
-      const obj = data as {
-        error?: string[]
-        result?: Record<string, { a?: string[]; b?: string[]; c?: string[] }>
-      }
-      if (obj.error && obj.error.length > 0) {
-        // Fallback to per-symbol when one pair in the batch is unknown
-        const settled = await Promise.allSettled(valid.map((s) => this.getTicker(s)))
-        return settled
-          .filter((r): r is PromiseFulfilledResult<Tick> => r.status === 'fulfilled')
-          .map((r) => r.value)
-      }
-      const result = obj.result ?? {}
-      const now = Date.now()
-      const ticks: Tick[] = []
-      for (const sym of valid) {
-        const pair = toExchangeSymbol(sym, this.name)
-        const entry = result[pair] ?? result[pair.replace('/', '')]
-        if (!entry) continue
-        const ask = parseNum(entry.a?.[0])
-        const bid = parseNum(entry.b?.[0])
-        const last = parseNum(entry.c?.[0]) || null
-        if (bid > 0 && ask > 0) {
-          ticks.push({ exchange: this.name, symbol: sym, bid, ask, last, tsMs: now })
+      return await runWithBackoff(this.name, this.backoff, async () => {
+        const { data } = await fetchJson(
+          `https://api.kraken.com/0/public/Ticker?pair=${encodeURIComponent(pairs.join(','))}`,
+        )
+        const obj = data as {
+          error?: string[]
+          result?: Record<string, { a?: string[]; b?: string[]; c?: string[] }>
         }
-      }
-      return ticks
-    } catch {
+        if (obj.error && obj.error.length > 0) {
+          // Fallback to per-symbol when one pair in the batch is unknown
+          const settled = await Promise.allSettled(valid.map((s) => this.getTicker(s)))
+          return settled
+            .filter((r): r is PromiseFulfilledResult<Tick> => r.status === 'fulfilled')
+            .map((r) => r.value)
+        }
+        const result = obj.result ?? {}
+        const now = Date.now()
+        const ticks: Tick[] = []
+        for (const sym of valid) {
+          const pair = toExchangeSymbol(sym, this.name)
+          const entry = result[pair] ?? result[pair.replace('/', '')]
+          if (!entry) continue
+          const ask = parseNum(entry.a?.[0])
+          const bid = parseNum(entry.b?.[0])
+          const last = parseNum(entry.c?.[0]) || null
+          if (bid > 0 && ask > 0) {
+            ticks.push({ exchange: this.name, symbol: sym, bid, ask, last, tsMs: now })
+          }
+        }
+        return ticks
+      })
+    } catch (err) {
+      if (err instanceof VenueUnavailableError) throw err
       const settled = await Promise.allSettled(valid.map((s) => this.getTicker(s)))
       return settled
         .filter((r): r is PromiseFulfilledResult<Tick> => r.status === 'fulfilled')
@@ -143,28 +217,30 @@ class KrakenConnector implements ExchangeConnector {
     if (this.missing.has(pair)) {
       throw new VenueUnavailableError(`pair ${pair} not listed on kraken`)
     }
-    const { data } = await fetchJson(
-      `https://api.kraken.com/0/public/Ticker?pair=${encodeURIComponent(pair)}`,
-    )
-    const obj = data as {
-      error?: string[]
-      result?: Record<string, { a?: string[]; b?: string[]; c?: string[] }>
-    }
-    if (obj.error && obj.error.length > 0) {
-      if (obj.error.some((e) => e.toLowerCase().includes('unknown asset pair'))) {
-        this.missing.mark(pair)
-        throw new VenueUnavailableError(`pair ${pair} not listed on kraken`)
+    return runWithBackoff(this.name, this.backoff, async () => {
+      const { data } = await fetchJson(
+        `https://api.kraken.com/0/public/Ticker?pair=${encodeURIComponent(pair)}`,
+      )
+      const obj = data as {
+        error?: string[]
+        result?: Record<string, { a?: string[]; b?: string[]; c?: string[] }>
       }
-      throw new Error(`Kraken error: ${obj.error.join(', ')}`)
-    }
-    const result = obj.result ?? {}
-    const entry = result[pair] ?? result[pair.replace('/', '')]
-    if (!entry) throw new Error(`no ticker data for ${pair}`)
-    const ask = parseNum(entry.a?.[0])
-    const bid = parseNum(entry.b?.[0])
-    const last = parseNum(entry.c?.[0]) || null
-    if (bid <= 0 || ask <= 0) throw new Error(`invalid quote for ${pair}`)
-    return { exchange: this.name, symbol, bid, ask, last, tsMs: Date.now() }
+      if (obj.error && obj.error.length > 0) {
+        if (obj.error.some((e) => e.toLowerCase().includes('unknown asset pair'))) {
+          this.missing.mark(pair)
+          throw new VenueUnavailableError(`pair ${pair} not listed on kraken`)
+        }
+        throw new Error(`Kraken error: ${obj.error.join(', ')}`)
+      }
+      const result = obj.result ?? {}
+      const entry = result[pair] ?? result[pair.replace('/', '')]
+      if (!entry) throw new Error(`no ticker data for ${pair}`)
+      const ask = parseNum(entry.a?.[0])
+      const bid = parseNum(entry.b?.[0])
+      const last = parseNum(entry.c?.[0]) || null
+      if (bid <= 0 || ask <= 0) throw new Error(`invalid quote for ${pair}`)
+      return { exchange: this.name, symbol, bid, ask, last, tsMs: Date.now() }
+    })
   }
 
   async getOrderbook(symbol: string, depth = 5): Promise<OrderBook> {
@@ -172,52 +248,57 @@ class KrakenConnector implements ExchangeConnector {
     if (this.missing.has(pair)) {
       throw new VenueUnavailableError(`pair ${pair} not listed on kraken`)
     }
-    const { data } = await fetchJson(
-      `https://api.kraken.com/0/public/Depth?pair=${encodeURIComponent(pair)}&count=${depth}`,
-    )
-    const obj = data as { result?: Record<string, { bids?: unknown[]; asks?: unknown[] }> }
-    const result = obj.result ?? {}
-    const entry = result[pair] ?? result[pair.replace('/', '')]
-    if (!entry) throw new Error(`no orderbook for ${pair}`)
-    return {
-      exchange: this.name,
-      symbol,
-      bids: parseLevels(entry.bids, depth),
-      asks: parseLevels(entry.asks, depth),
-    }
+    return runWithBackoff(this.name, this.backoff, async () => {
+      const { data } = await fetchJson(
+        `https://api.kraken.com/0/public/Depth?pair=${encodeURIComponent(pair)}&count=${depth}`,
+      )
+      const obj = data as { result?: Record<string, { bids?: unknown[]; asks?: unknown[] }> }
+      const result = obj.result ?? {}
+      const entry = result[pair] ?? result[pair.replace('/', '')]
+      if (!entry) throw new Error(`no orderbook for ${pair}`)
+      return {
+        exchange: this.name,
+        symbol,
+        bids: parseLevels(entry.bids, depth),
+        asks: parseLevels(entry.asks, depth),
+      }
+    })
   }
 }
 
 class GateConnector implements ExchangeConnector {
   readonly name = 'gate'
   private missing = new MissingCache()
+  private backoff = new VenueBackoff()
 
   async getTicker(symbol: string): Promise<Tick> {
     const pair = toExchangeSymbol(symbol, this.name)
     if (this.missing.has(pair)) {
       throw new VenueUnavailableError(`pair ${pair} not listed on gate`)
     }
-    try {
-      const { data } = await fetchJson(
-        `https://api.gateio.ws/api/v4/spot/tickers?currency_pair=${encodeURIComponent(pair)}`,
-      )
-      if (!Array.isArray(data) || data.length === 0) {
-        this.missing.mark(pair)
-        throw new VenueUnavailableError(`pair ${pair} not listed on gate`)
+    return runWithBackoff(this.name, this.backoff, async () => {
+      try {
+        const { data } = await fetchJson(
+          `https://api.gateio.ws/api/v4/spot/tickers?currency_pair=${encodeURIComponent(pair)}`,
+        )
+        if (!Array.isArray(data) || data.length === 0) {
+          this.missing.mark(pair)
+          throw new VenueUnavailableError(`pair ${pair} not listed on gate`)
+        }
+        const entry = data[0] as { highest_bid?: string; lowest_ask?: string; last?: string }
+        const bid = parseNum(entry.highest_bid)
+        const ask = parseNum(entry.lowest_ask)
+        const last = entry.last ? parseNum(entry.last) : null
+        if (bid <= 0 || ask <= 0) throw new Error(`no bid/ask for ${pair}`)
+        return { exchange: this.name, symbol, bid, ask, last, tsMs: Date.now() }
+      } catch (err) {
+        if (err instanceof ExchangeFetchError && (err.status === 400 || err.status === 404)) {
+          this.missing.mark(pair)
+          throw new VenueUnavailableError(`pair ${pair} not listed on gate`)
+        }
+        throw err
       }
-      const entry = data[0] as { highest_bid?: string; lowest_ask?: string; last?: string }
-      const bid = parseNum(entry.highest_bid)
-      const ask = parseNum(entry.lowest_ask)
-      const last = entry.last ? parseNum(entry.last) : null
-      if (bid <= 0 || ask <= 0) throw new Error(`no bid/ask for ${pair}`)
-      return { exchange: this.name, symbol, bid, ask, last, tsMs: Date.now() }
-    } catch (err) {
-      if (err instanceof ExchangeFetchError && (err.status === 400 || err.status === 404)) {
-        this.missing.mark(pair)
-        throw new VenueUnavailableError(`pair ${pair} not listed on gate`)
-      }
-      throw err
-    }
+    })
   }
 
   async getOrderbook(symbol: string, depth = 5): Promise<OrderBook> {
@@ -225,22 +306,25 @@ class GateConnector implements ExchangeConnector {
     if (this.missing.has(pair)) {
       throw new VenueUnavailableError(`pair ${pair} not listed on gate`)
     }
-    const { data } = await fetchJson(
-      `https://api.gateio.ws/api/v4/spot/order_book?currency_pair=${encodeURIComponent(pair)}&limit=${depth}&with_id=false`,
-    )
-    const obj = data as { bids?: unknown[]; asks?: unknown[] }
-    return {
-      exchange: this.name,
-      symbol,
-      bids: parseLevels(obj.bids, depth),
-      asks: parseLevels(obj.asks, depth),
-    }
+    return runWithBackoff(this.name, this.backoff, async () => {
+      const { data } = await fetchJson(
+        `https://api.gateio.ws/api/v4/spot/order_book?currency_pair=${encodeURIComponent(pair)}&limit=${depth}&with_id=false`,
+      )
+      const obj = data as { bids?: unknown[]; asks?: unknown[] }
+      return {
+        exchange: this.name,
+        symbol,
+        bids: parseLevels(obj.bids, depth),
+        asks: parseLevels(obj.asks, depth),
+      }
+    })
   }
 }
 
 class LBankConnector implements ExchangeConnector {
   readonly name = 'lbank'
   private missing = new MissingCache()
+  private backoff = new VenueBackoff()
 
   async getTicker(symbol: string): Promise<Tick> {
     const book = await this.getOrderbook(symbol, 1)
@@ -264,69 +348,80 @@ class LBankConnector implements ExchangeConnector {
     if (this.missing.has(pair)) {
       throw new VenueUnavailableError(`pair ${pair} not listed on lbank`)
     }
-    try {
-      const { data } = await fetchJson(
-        `https://api.lbkex.com/v2/depth.do?symbol=${encodeURIComponent(pair)}&size=${depth}`,
-        { 'User-Agent': BROWSER_UA },
-      )
-      const body = data as {
-        result?: string | boolean
-        data?: { bids?: unknown[]; asks?: unknown[] }
-        msg?: string
+    return runWithBackoff(this.name, this.backoff, async () => {
+      try {
+        const { data } = await fetchJson(
+          `https://api.lbkex.com/v2/depth.do?symbol=${encodeURIComponent(pair)}&size=${depth}`,
+          { 'User-Agent': BROWSER_UA },
+        )
+        const body = data as {
+          result?: string | boolean
+          data?: { bids?: unknown[]; asks?: unknown[] }
+          msg?: string
+        }
+        if (String(body.result ?? 'true').toLowerCase() !== 'true') {
+          this.missing.mark(pair)
+          throw new VenueUnavailableError(`pair ${pair} not listed on lbank`)
+        }
+        return {
+          exchange: this.name,
+          symbol,
+          bids: parseLevels(body.data?.bids, depth),
+          asks: parseLevels(body.data?.asks, depth),
+        }
+      } catch (err) {
+        if (err instanceof ExchangeFetchError) {
+          if (err.status === 404) {
+            this.missing.mark(pair)
+            throw new VenueUnavailableError(`pair ${pair} not listed on lbank`)
+          }
+          if (err.status === 403 || err.isNonJson) {
+            this.backoff.recordHardBlock()
+            throw new VenueUnavailableError('LBank temporarily gated')
+          }
+        }
+        throw err
       }
-      if (String(body.result ?? 'true').toLowerCase() !== 'true') {
-        this.missing.mark(pair)
-        throw new VenueUnavailableError(`pair ${pair} not listed on lbank`)
-      }
-      return {
-        exchange: this.name,
-        symbol,
-        bids: parseLevels(body.data?.bids, depth),
-        asks: parseLevels(body.data?.asks, depth),
-      }
-    } catch (err) {
-      if (err instanceof ExchangeFetchError && err.status === 404) {
-        this.missing.mark(pair)
-        throw new VenueUnavailableError(`pair ${pair} not listed on lbank`)
-      }
-      throw err
-    }
+    })
   }
 }
 
 class BigOneConnector implements ExchangeConnector {
   readonly name = 'bigone'
   private missing = new MissingCache()
+  private backoff = new VenueBackoff()
 
   async getTicker(symbol: string): Promise<Tick> {
     const pair = toExchangeSymbol(symbol, this.name)
     if (this.missing.has(pair)) {
       throw new VenueUnavailableError(`pair ${pair} not listed on bigone`)
     }
-    try {
-      const { data } = await fetchJson(
-        `https://big.one/api/v3/asset_pairs/${encodeURIComponent(pair)}/ticker`,
-      )
-      const body = data as {
-        code?: number
-        data?: { bid?: { price?: string }; ask?: { price?: string }; close?: string }
+    return runWithBackoff(this.name, this.backoff, async () => {
+      try {
+        const { data } = await fetchJson(
+          `https://big.one/api/v3/asset_pairs/${encodeURIComponent(pair)}/ticker`,
+        )
+        const body = data as {
+          code?: number
+          data?: { bid?: { price?: string }; ask?: { price?: string }; close?: string }
+        }
+        if ((body.code ?? 0) !== 0) {
+          this.missing.mark(pair)
+          throw new VenueUnavailableError(`pair ${pair} not listed on bigone`)
+        }
+        const bid = parseNum(body.data?.bid?.price)
+        const ask = parseNum(body.data?.ask?.price)
+        const last = body.data?.close ? parseNum(body.data.close) : null
+        if (bid <= 0 || ask <= 0) throw new Error(`no bid/ask for ${pair}`)
+        return { exchange: this.name, symbol, bid, ask, last, tsMs: Date.now() }
+      } catch (err) {
+        if (err instanceof ExchangeFetchError && err.status === 404) {
+          this.missing.mark(pair)
+          throw new VenueUnavailableError(`pair ${pair} not listed on bigone`)
+        }
+        throw err
       }
-      if ((body.code ?? 0) !== 0) {
-        this.missing.mark(pair)
-        throw new VenueUnavailableError(`pair ${pair} not listed on bigone`)
-      }
-      const bid = parseNum(body.data?.bid?.price)
-      const ask = parseNum(body.data?.ask?.price)
-      const last = body.data?.close ? parseNum(body.data.close) : null
-      if (bid <= 0 || ask <= 0) throw new Error(`no bid/ask for ${pair}`)
-      return { exchange: this.name, symbol, bid, ask, last, tsMs: Date.now() }
-    } catch (err) {
-      if (err instanceof ExchangeFetchError && err.status === 404) {
-        this.missing.mark(pair)
-        throw new VenueUnavailableError(`pair ${pair} not listed on bigone`)
-      }
-      throw err
-    }
+    })
   }
 
   async getOrderbook(symbol: string, depth = 5): Promise<OrderBook> {
@@ -334,173 +429,171 @@ class BigOneConnector implements ExchangeConnector {
     if (this.missing.has(pair)) {
       throw new VenueUnavailableError(`pair ${pair} not listed on bigone`)
     }
-    const { data } = await fetchJson(
-      `https://big.one/api/v3/asset_pairs/${encodeURIComponent(pair)}/depth?limit=${depth}`,
-    )
-    const body = data as {
-      code?: number
-      data?: {
-        bids?: Array<{ price: string; quantity: string }>
-        asks?: Array<{ price: string; quantity: string }>
+    return runWithBackoff(this.name, this.backoff, async () => {
+      const { data } = await fetchJson(
+        `https://big.one/api/v3/asset_pairs/${encodeURIComponent(pair)}/depth?limit=${depth}`,
+      )
+      const body = data as {
+        code?: number
+        data?: {
+          bids?: Array<{ price: string; quantity: string }>
+          asks?: Array<{ price: string; quantity: string }>
+        }
       }
-    }
-    if ((body.code ?? 0) !== 0) {
-      throw new Error(`BigONE depth error code ${body.code}`)
-    }
-    const mapLevels = (arr?: Array<{ price: string; quantity: string }>): OrderBookLevel[] =>
-      (arr ?? [])
-        .slice(0, depth)
-        .map((e) => ({ price: parseNum(e.price), size: parseNum(e.quantity) }))
-        .filter((l) => l.price > 0 && l.size > 0)
-    return {
-      exchange: this.name,
-      symbol,
-      bids: mapLevels(body.data?.bids),
-      asks: mapLevels(body.data?.asks),
-    }
+      if ((body.code ?? 0) !== 0) {
+        throw new Error(`BigONE depth error code ${body.code}`)
+      }
+      const mapLevels = (arr?: Array<{ price: string; quantity: string }>): OrderBookLevel[] =>
+        (arr ?? [])
+          .slice(0, depth)
+          .map((e) => ({ price: parseNum(e.price), size: parseNum(e.quantity) }))
+          .filter((l) => l.price > 0 && l.size > 0)
+      return {
+        exchange: this.name,
+        symbol,
+        bids: mapLevels(body.data?.bids),
+        asks: mapLevels(body.data?.asks),
+      }
+    })
   }
 }
 
 class SafeTradeConnector implements ExchangeConnector {
   readonly name = 'safetrade'
-  private blockedUntil = 0
+  private backoff = new VenueBackoff()
   private missing = new MissingCache()
 
   async getTicker(symbol: string): Promise<Tick> {
-    if (Date.now() < this.blockedUntil) {
-      throw new VenueUnavailableError('SafeTrade temporarily gated')
-    }
     const market = toExchangeSymbol(symbol, this.name)
     if (this.missing.has(market)) {
       throw new VenueUnavailableError(`market ${market} not listed on safetrade`)
     }
-    try {
-      const { data } = await fetchJson(
-        `https://safe.trade/api/v2/peatio/public/markets/${encodeURIComponent(market)}/tickers`,
-        { 'User-Agent': BROWSER_UA },
-      )
-      const ticker = (data as { ticker?: { sell?: string; buy?: string; last?: string } }).ticker
-      if (!ticker) throw new Error(`no ticker data for ${market}`)
-      const bid = parseNum(ticker.sell)
-      const ask = parseNum(ticker.buy)
-      const last = ticker.last ? parseNum(ticker.last) : null
-      if (bid <= 0 || ask <= 0) throw new Error(`empty quote for ${market}`)
-      return { exchange: this.name, symbol, bid, ask, last, tsMs: Date.now() }
-    } catch (err) {
-      if (err instanceof ExchangeFetchError) {
-        if (err.status === 404) {
-          this.missing.mark(market)
-          throw new VenueUnavailableError(`market ${market} not listed on safetrade`)
+    return runWithBackoff(this.name, this.backoff, async () => {
+      try {
+        const { data } = await fetchJson(
+          `https://safe.trade/api/v2/peatio/public/markets/${encodeURIComponent(market)}/tickers`,
+          { 'User-Agent': BROWSER_UA },
+        )
+        const ticker = (data as { ticker?: { sell?: string; buy?: string; last?: string } }).ticker
+        if (!ticker) throw new Error(`no ticker data for ${market}`)
+        const bid = parseNum(ticker.sell)
+        const ask = parseNum(ticker.buy)
+        const last = ticker.last ? parseNum(ticker.last) : null
+        if (bid <= 0 || ask <= 0) throw new Error(`empty quote for ${market}`)
+        return { exchange: this.name, symbol, bid, ask, last, tsMs: Date.now() }
+      } catch (err) {
+        if (err instanceof ExchangeFetchError) {
+          if (err.status === 404) {
+            this.missing.mark(market)
+            throw new VenueUnavailableError(`market ${market} not listed on safetrade`)
+          }
+          // Back off both on HTTP 403/503 and on HTTP 200 Cloudflare HTML challenge pages
+          if (err.status === 403 || err.status === 503 || err.isNonJson) {
+            this.backoff.recordHardBlock()
+            throw new VenueUnavailableError('SafeTrade temporarily gated')
+          }
         }
-        // Back off both on HTTP 403/503 and on HTTP 200 Cloudflare HTML challenge pages
-        if (err.status === 403 || err.status === 503 || err.isNonJson) {
-          this.blockedUntil = Date.now() + BLOCKED_TTL_MS
-          throw new VenueUnavailableError('SafeTrade temporarily gated')
-        }
+        throw err
       }
-      throw err
-    }
+    })
   }
 
   async getOrderbook(symbol: string, depth = 5): Promise<OrderBook> {
-    if (Date.now() < this.blockedUntil) {
-      throw new VenueUnavailableError('SafeTrade temporarily gated')
-    }
     const market = toExchangeSymbol(symbol, this.name)
-    try {
-      const { data } = await fetchJson(
-        `https://safe.trade/api/v2/peatio/public/markets/${encodeURIComponent(market)}/depth?limit=${depth}`,
-        { 'User-Agent': BROWSER_UA },
-      )
-      const obj = data as { bids?: unknown[]; asks?: unknown[] }
-      return {
-        exchange: this.name,
-        symbol,
-        bids: parseLevels(obj.bids, depth),
-        asks: parseLevels(obj.asks, depth),
+    return runWithBackoff(this.name, this.backoff, async () => {
+      try {
+        const { data } = await fetchJson(
+          `https://safe.trade/api/v2/peatio/public/markets/${encodeURIComponent(market)}/depth?limit=${depth}`,
+          { 'User-Agent': BROWSER_UA },
+        )
+        const obj = data as { bids?: unknown[]; asks?: unknown[] }
+        return {
+          exchange: this.name,
+          symbol,
+          bids: parseLevels(obj.bids, depth),
+          asks: parseLevels(obj.asks, depth),
+        }
+      } catch (err) {
+        if (err instanceof ExchangeFetchError && (err.status === 403 || err.status === 503 || err.isNonJson)) {
+          this.backoff.recordHardBlock()
+          throw new VenueUnavailableError('SafeTrade temporarily gated')
+        }
+        throw err
       }
-    } catch (err) {
-      if (err instanceof ExchangeFetchError && (err.status === 403 || err.status === 503 || err.isNonJson)) {
-        this.blockedUntil = Date.now() + BLOCKED_TTL_MS
-        throw new VenueUnavailableError('SafeTrade temporarily gated')
-      }
-      throw err
-    }
+    })
   }
 }
 
 class BybitConnector implements ExchangeConnector {
   readonly name = 'bybit'
-  private blockedUntil = 0
+  private backoff = new VenueBackoff()
   private missing = new MissingCache()
 
   async getTicker(symbol: string): Promise<Tick> {
-    if (Date.now() < this.blockedUntil) {
-      throw new VenueUnavailableError('Bybit temporarily geo-blocked')
-    }
     const pair = toExchangeSymbol(symbol, this.name)
     if (this.missing.has(pair)) {
       throw new VenueUnavailableError(`pair ${pair} not listed on bybit`)
     }
-    try {
-      const { data } = await fetchJson(
-        `https://api.bybit.com/v5/market/tickers?category=spot&symbol=${encodeURIComponent(pair)}`,
-      )
-      const body = data as {
-        retCode?: number
-        retMsg?: string
-        result?: { list?: Array<{ bid1Price?: string; ask1Price?: string; lastPrice?: string }> }
-      }
-      if (body.retCode !== 0) {
-        if (body.retCode === 10001) {
-          this.missing.mark(pair)
-          throw new VenueUnavailableError(`pair ${pair} not listed on bybit`)
+    return runWithBackoff(this.name, this.backoff, async () => {
+      try {
+        const { data } = await fetchJson(
+          `https://api.bybit.com/v5/market/tickers?category=spot&symbol=${encodeURIComponent(pair)}`,
+        )
+        const body = data as {
+          retCode?: number
+          retMsg?: string
+          result?: { list?: Array<{ bid1Price?: string; ask1Price?: string; lastPrice?: string }> }
         }
-        throw new Error(`Bybit error ${body.retCode}: ${body.retMsg ?? 'unknown'}`)
+        if (body.retCode !== 0) {
+          if (body.retCode === 10001) {
+            this.missing.mark(pair)
+            throw new VenueUnavailableError(`pair ${pair} not listed on bybit`)
+          }
+          throw new Error(`Bybit error ${body.retCode}: ${body.retMsg ?? 'unknown'}`)
+        }
+        const entry = body.result?.list?.[0]
+        if (!entry) throw new Error(`no ticker for ${pair}`)
+        const bid = parseNum(entry.bid1Price)
+        const ask = parseNum(entry.ask1Price)
+        const last = entry.lastPrice ? parseNum(entry.lastPrice) : null
+        if (bid <= 0 || ask <= 0) throw new Error(`empty book on Bybit for ${pair}`)
+        return { exchange: this.name, symbol, bid, ask, last, tsMs: Date.now() }
+      } catch (err) {
+        if (err instanceof ExchangeFetchError && (err.status === 403 || err.isNonJson)) {
+          this.backoff.recordHardBlock()
+          throw new VenueUnavailableError('Bybit temporarily geo-blocked')
+        }
+        throw err
       }
-      const entry = body.result?.list?.[0]
-      if (!entry) throw new Error(`no ticker for ${pair}`)
-      const bid = parseNum(entry.bid1Price)
-      const ask = parseNum(entry.ask1Price)
-      const last = entry.lastPrice ? parseNum(entry.lastPrice) : null
-      if (bid <= 0 || ask <= 0) throw new Error(`empty book on Bybit for ${pair}`)
-      return { exchange: this.name, symbol, bid, ask, last, tsMs: Date.now() }
-    } catch (err) {
-      if (err instanceof ExchangeFetchError && (err.status === 403 || err.isNonJson)) {
-        this.blockedUntil = Date.now() + BLOCKED_TTL_MS
-        throw new VenueUnavailableError('Bybit temporarily geo-blocked')
-      }
-      throw err
-    }
+    })
   }
 
   async getOrderbook(symbol: string, depth = 5): Promise<OrderBook> {
-    if (Date.now() < this.blockedUntil) {
-      throw new VenueUnavailableError('Bybit temporarily geo-blocked')
-    }
     const pair = toExchangeSymbol(symbol, this.name)
-    try {
-      const { data } = await fetchJson(
-        `https://api.bybit.com/v5/market/orderbook?category=spot&symbol=${encodeURIComponent(pair)}&limit=${depth}`,
-      )
-      const body = data as {
-        retCode?: number
-        result?: { b?: unknown[]; a?: unknown[] }
+    return runWithBackoff(this.name, this.backoff, async () => {
+      try {
+        const { data } = await fetchJson(
+          `https://api.bybit.com/v5/market/orderbook?category=spot&symbol=${encodeURIComponent(pair)}&limit=${depth}`,
+        )
+        const body = data as {
+          retCode?: number
+          result?: { b?: unknown[]; a?: unknown[] }
+        }
+        if (body.retCode !== 0) throw new Error(`Bybit orderbook error ${body.retCode}`)
+        return {
+          exchange: this.name,
+          symbol,
+          bids: parseLevels(body.result?.b, depth),
+          asks: parseLevels(body.result?.a, depth),
+        }
+      } catch (err) {
+        if (err instanceof ExchangeFetchError && (err.status === 403 || err.isNonJson)) {
+          this.backoff.recordHardBlock()
+          throw new VenueUnavailableError('Bybit temporarily geo-blocked')
+        }
+        throw err
       }
-      if (body.retCode !== 0) throw new Error(`Bybit orderbook error ${body.retCode}`)
-      return {
-        exchange: this.name,
-        symbol,
-        bids: parseLevels(body.result?.b, depth),
-        asks: parseLevels(body.result?.a, depth),
-      }
-    } catch (err) {
-      if (err instanceof ExchangeFetchError && (err.status === 403 || err.isNonJson)) {
-        this.blockedUntil = Date.now() + BLOCKED_TTL_MS
-        throw new VenueUnavailableError('Bybit temporarily geo-blocked')
-      }
-      throw err
-    }
+    })
   }
 }
 

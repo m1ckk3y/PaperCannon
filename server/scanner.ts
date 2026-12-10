@@ -1,4 +1,4 @@
-import { VenueUnavailableError } from './exchanges.ts'
+import { isTransientNetworkError, VenueUnavailableError } from './exchanges.ts'
 import { AsyncMutex } from './mutex.ts'
 import { filterOutlierPrices, PaperEngine } from './paper.ts'
 import { crossingSpreads, computeSpread } from './spread.ts'
@@ -227,7 +227,7 @@ export class MarketPipeline {
                 }
               })
               .catch((err) => {
-                if (err instanceof VenueUnavailableError) return
+                if (err instanceof VenueUnavailableError || isTransientNetworkError(err)) return
                 this.warnThrottled(
                   `poll:${ex}`,
                   `Batch ticker poll failed on ${ex}: ${err instanceof Error ? err.message : String(err)}`,
@@ -243,7 +243,7 @@ export class MarketPipeline {
                   this.recordTick(tick)
                 })
                 .catch((err) => {
-                  if (err instanceof VenueUnavailableError) return
+                  if (err instanceof VenueUnavailableError || isTransientNetworkError(err)) return
                   const msg = err instanceof Error ? err.message : String(err)
                   if (!msg.includes('cooldown') && !msg.includes('not listed')) {
                     this.warnThrottled(`poll:${ex}:${symbol}`, `Ticker poll failed on ${ex} ${symbol}: ${msg}`)
@@ -307,7 +307,7 @@ export class MarketPipeline {
       this.pruneBookCache(now, ttlMs)
       return book
     } catch (err) {
-      if (err instanceof VenueUnavailableError) return null
+      if (err instanceof VenueUnavailableError || isTransientNetworkError(err)) return null
       const msg = err instanceof Error ? err.message : String(err)
       if (!msg.includes('cooldown') && !msg.includes('not listed')) {
         this.warnThrottled(`book:${key}`, `Orderbook fetch failed for ${key}: ${msg}`)
