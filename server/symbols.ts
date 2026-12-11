@@ -1,3 +1,5 @@
+import { getVenueDefinition } from './venues.ts'
+
 export interface CanonicalSymbol {
   base: string
   quote: string
@@ -5,17 +7,6 @@ export interface CanonicalSymbol {
 }
 
 const KNOWN_QUOTES = ['USDT', 'USDC', 'USD', 'BTC', 'ETH'] as const
-
-const EXCHANGE_SEPARATOR: Record<string, string> = {
-  kraken: '/',
-  gate: '_',
-  safetrade: '',
-  lbank: '_',
-  bigone: '-',
-  bybit: '',
-}
-
-const EXCHANGE_LOWERCASE = new Set(['safetrade', 'lbank'])
 
 const ALNUM_RE = /^[A-Z0-9]+$/
 
@@ -76,7 +67,8 @@ export function normalizeSymbol(symbol: string): string {
 
 export function toExchangeSymbol(symbol: string, exchange: string): string {
   const canon = parseSymbol(symbol)
-  const sep = EXCHANGE_SEPARATOR[exchange] ?? '_'
+  const venue = getVenueDefinition(exchange)
+  const sep = venue?.symbolSeparator ?? '_'
   const pair = `${canon.base}${sep}${canon.quote}`
-  return EXCHANGE_LOWERCASE.has(exchange) ? pair.toLowerCase() : pair
+  return venue?.lowercaseSymbol ? pair.toLowerCase() : pair
 }

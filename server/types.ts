@@ -196,9 +196,15 @@ export interface RuntimeSettings {
   taker_fees: Record<string, number>
 }
 
+export interface RecordedBookSnapshot {
+  bids: OrderBookLevel[]
+  asks: OrderBookLevel[]
+}
+
 export interface RecordedFrame {
   tsMs: number
   ticks: Record<string, Record<string, { bid: number; ask: number; last: number | null }>>
+  books?: Record<string, Record<string, RecordedBookSnapshot>>
 }
 
 export interface ReplayRecordingMeta {
@@ -208,6 +214,7 @@ export interface ReplayRecordingMeta {
   symbols: string[]
   frame_count: number
   builtin: boolean
+  has_books?: boolean
 }
 
 export interface ReplayRecording extends ReplayRecordingMeta {
@@ -228,7 +235,35 @@ export interface ReplayRunResult {
   avg_net_bps: number
   total_volume_quote: number
   transfers_count: number
+  latency_missed_fills: number
+  partial_fills: number
+  one_leg_risk_events: number
+  used_orderbook_depth: boolean
   equity_curve: EquityPoint[]
   by_symbol: SymbolAnalytics[]
   by_route: RouteAnalytics[]
 }
+
+export interface TransferResult {
+  ok: boolean
+  reason?: string
+  transfer?: TransferRecord
+}
+
+export interface TransferRoutePreview {
+  supported: boolean
+  asset: string
+  from_exchange: string
+  to_exchange: string
+  network: string | null
+  fee: number
+  min: number
+  confirm_sec: number
+  available: number
+  max_sendable: number
+  reason?: string
+}
+
+export type EventLogEntry =
+  | { kind: 'trade'; ts: string; data: PaperFilledTrade }
+  | { kind: 'transfer'; ts: string; data: TransferRecord }

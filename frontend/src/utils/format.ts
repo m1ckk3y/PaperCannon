@@ -42,17 +42,47 @@ export async function safeJson<T = Record<string, unknown>>(res: Response): Prom
   }
 }
 
+export async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+  timeoutMs = 10_000,
+): Promise<Response> {
+  if (init.signal) {
+    return fetch(input, init)
+  }
+  const controller = new AbortController()
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetch(input, { ...init, signal: controller.signal })
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('Request timed out')
+    }
+    throw err
+  } finally {
+    window.clearTimeout(timer)
+  }
+}
+
+const DEFAULT_EXCHANGE_LABELS: Record<string, string> = {
+  kraken: 'Kraken',
+  gate: 'Gate.io',
+  safetrade: 'SafeTrade',
+  lbank: 'LBank',
+  bigone: 'BigONE',
+  bybit: 'Bybit',
+}
+
+let dynamicExchangeLabels: Record<string, string> = { ...DEFAULT_EXCHANGE_LABELS }
+
+export function setExchangeLabels(labels: Record<string, string> | undefined): void {
+  if (!labels) return
+  dynamicExchangeLabels = { ...DEFAULT_EXCHANGE_LABELS, ...labels }
+}
+
 /** Human label for an exchange ticker. */
 export function exchangeLabel(key: string): string {
-  const labels: Record<string, string> = {
-    kraken: 'Kraken',
-    gate: 'Gate.io',
-    safetrade: 'SafeTrade',
-    lbank: 'LBank',
-    bigone: 'BigONE',
-    bybit: 'Bybit',
-  }
-  return labels[key] ?? key
+  return dynamicExchangeLabels[key] ?? key
 }
 
 /** Decode a preset fee map (stored as a JSON string) into an object. */

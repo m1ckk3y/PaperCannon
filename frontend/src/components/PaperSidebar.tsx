@@ -1,6 +1,6 @@
-import { memo, useMemo, useState } from 'react'
-import type { PaperState } from '../types.ts'
-import { exchangeLabel, fmt, num } from '../utils/format.ts'
+import { memo, useEffect, useMemo, useState } from 'react'
+import type { PaperState, TransferRoutePreview } from '../types.ts'
+import { exchangeLabel, fmt, num, safeJson } from '../utils/format.ts'
 import { ExchangeBadge, SectionHeading } from './Common.tsx'
 
 interface PaperSidebarProps {
@@ -24,6 +24,8 @@ export const PaperSidebar = memo(function PaperSidebar({
   const [tfFrom, setTfFrom] = useState('')
   const [tfTo, setTfTo] = useState('')
   const [tfAmount, setTfAmount] = useState('')
+  const [confirmReset, setConfirmReset] = useState(false)
+  const [routePreview, setRoutePreview] = useState<TransferRoutePreview | null>(null)
 
   const tfSourceBalance = (ex: string, asset: string) =>
     num(paper?.balances?.[ex]?.[asset] ?? '0')
@@ -38,8 +40,77 @@ export const PaperSidebar = memo(function PaperSidebar({
   const assetDefault = affordable[0] ?? balanceAssets[0] ?? ''
   const activeAsset = balanceAssets.includes(tfAsset) ? tfAsset : assetDefault
 
+  // Auto-cancel inline reset confirmation after 5 seconds so accidental double-clicks stay safe
+  useEffect(() => {
+    if (!confirmReset) return
+    const timer = window.setTimeout(() => setConfirmReset(false), 5000)
+    return () => window.clearTimeout(timer)
+  }, [confirmReset])
+
+  const sourceBalanceStr = tfFrom && activeAsset ? (paper?.balances?.[tfFrom]?.[activeAsset] ?? '0') : ''
+
+  // Fetch transfer route preview (cheapest shared network, fee, min, max sendable)
+  useEffect(() => {
+    if (!activeAsset || !tfFrom || !tfTo || tfFrom === tfTo) {
+      return
+    }
+    let cancelled = false
+    const controller = new AbortController()
+    const url = `/api/paper/transfer-route?asset=${encodeURIComponent(activeAsset)}&from=${encodeURIComponent(tfFrom)}&to=${encodeURIComponent(tfTo)}`
+    fetch(url, { signal: controller.signal })
+      .then((res) => (res.ok ? safeJson<TransferRoutePreview>(res) : null))
+      .then((data) => {
+        if (!cancelled && data && typeof data.supported === 'boolean') {
+          setRoutePreview(data)
+        }
+      })
+      .catch(() => {
+        // Ignore aborted or transient preview requests
+      })
+    return () => {
+      cancelled = true
+      controller.abort()
+    }
+  }, [activeAsset, tfFrom, tfTo, sourceBalanceStr, paper?.transfer_delay_enabled, paper?.transfer_delay_scale])
+
+  const activePreview =
+    activeAsset &&
+    tfFrom &&
+    tfTo &&
+    tfFrom !== tfTo &&
+    routePreview &&
+    routePreview.asset === activeAsset &&
+    routePreview.from_exchange === tfFrom &&
+    routePreview.to_exchange === tfTo
+      ? routePreview
+      : null
+
+  const parsedAmount = Number(tfAmount.trim())
+  const amountValid = Number.isFinite(parsedAmount) && parsedAmount > 0
+  const belowMin =
+    Boolean(activePreview?.supported) &&
+    (activePreview?.min ?? 0) > 0 &&
+    amountValid &&
+    parsedAmount < (activePreview?.min ?? 0)
+  const exceedsMax =
+    Boolean(activePreview?.supported) &&
+    amountValid &&
+    parsedAmount > (activePreview?.max_sendable ?? 0) + 1e-12
+
+  const canSubmitTransfer =
+    !paperBusy &&
+    Boolean(activeAsset) &&
+    Boolean(tfFrom) &&
+    Boolean(tfTo) &&
+    tfFrom !== tfTo &&
+    amountValid &&
+    !belowMin &&
+    !exceedsMax &&
+    (activePreview === null || activePreview.supported)
+
   async function handleTransferSubmit(e: React.FormEvent) {
     e.preventDefault()
+    if (!canSubmitTransfer) return
     const ok = await onPaperAction('transfer', {
       asset: activeAsset,
       from_exchange: tfFrom,
@@ -47,6 +118,11 @@ export const PaperSidebar = memo(function PaperSidebar({
       amount: tfAmount.trim(),
     })
     if (ok) setTfAmount('')
+  }
+
+  async function handleConfirmReset() {
+    setConfirmReset(false)
+    await onPaperAction('reset')
   }
 
   return (
@@ -76,14 +152,35 @@ export const PaperSidebar = memo(function PaperSidebar({
             >
               {paper?.enabled ? 'Pause' : 'Resume'}
             </button>
-            <button
-              type="button"
-              className="btn btn--ghost"
-              onClick={() => void onPaperAction('reset')}
-              disabled={paperBusy}
-            >
-              Reset
-            </button>
+            {confirmReset ? (
+              <>
+                <button
+                  type="button"
+                  className="btn btn--warn"
+                  onClick={() => void handleConfirmReset()}
+                  disabled={paperBusy}
+                >
+                  Confirm reset?
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--ghost"
+                  onClick={() => setConfirmReset(false)}
+                  disabled={paperBusy}
+                >
+                  Cancel
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="btn btn--ghost"
+                onClick={() => setConfirmReset(true)}
+                disabled={paperBusy}
+              >
+                Reset
+              </button>
+            )}
           </div>
 
           {paperError && (
@@ -308,21 +405,42 @@ export const PaperSidebar = memo(function PaperSidebar({
               inputMode="decimal"
               aria-label="Amount"
             />
-            <button
-              type="submit"
-              className="btn btn--ghost"
-              disabled={
-                paperBusy ||
-                !activeAsset ||
-                !tfFrom ||
-                !tfTo ||
-                !tfAmount.trim() ||
-                tfFrom === tfTo
-              }
-            >
+            <button type="submit" className="btn btn--ghost" disabled={!canSubmitTransfer}>
               Transfer
             </button>
           </form>
+
+          {activePreview && (
+            <div
+              className={`transfer-route-info mono${
+                !activePreview.supported || belowMin || exceedsMax ? ' transfer-route-info--warn' : ''
+              }`}
+            >
+              {activePreview.supported ? (
+                <>
+                  <span>
+                    via <strong>{activePreview.network ?? 'default'}</strong> · fee{' '}
+                    {fmt(activePreview.fee, 4)} {activePreview.asset}
+                    {activePreview.min > 0 ? ` · min ${fmt(activePreview.min, 4)}` : ''}
+                    {activePreview.confirm_sec > 0 ? ` · ~${activePreview.confirm_sec}s` : ''}
+                    {belowMin ? ' · below min' : ''}
+                    {exceedsMax ? ' · exceeds max' : ''}
+                  </span>
+                  <button
+                    type="button"
+                    className="transfer-max-btn"
+                    disabled={activePreview.max_sendable <= 0}
+                    onClick={() => setTfAmount(String(activePreview.max_sendable))}
+                    title={`Fill max sendable (${fmt(activePreview.max_sendable, 6)} ${activePreview.asset})`}
+                  >
+                    Max {fmt(activePreview.max_sendable, 4)}
+                  </button>
+                </>
+              ) : (
+                <span>{activePreview.reason}</span>
+              )}
+            </div>
+          )}
 
           {paper.transfers?.length > 0 ? (
             <div className="table-wrap">

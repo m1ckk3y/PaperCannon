@@ -3,6 +3,7 @@ import path from 'node:path'
 import type { PaperSnapshot } from './paper.ts'
 import type {
   AlertConfig,
+  EventLogEntry,
   PresetRecord,
   ReplayRecording,
   ReplayRecordingMeta,
@@ -13,6 +14,7 @@ import type {
 const RECORDING_ID_RE = /^[A-Za-z0-9_-]{1,48}$/
 const MAX_RECORDINGS = 30
 const SAVE_DEBOUNCE_MS = 1_500
+const MAX_EVENT_LOG_BYTES = 10 * 1024 * 1024
 
 export interface PersistedState {
   version: 1
@@ -47,6 +49,7 @@ function writeJsonAtomic(filePath: string, data: unknown): void {
 export class LocalStorageStore {
   private readonly baseDir: string
   private readonly statePath: string
+  private readonly eventLogPath: string
   private readonly recordingsDir: string
   private debounceTimer: ReturnType<typeof setTimeout> | null = null
   private pendingProvider: (() => PersistedState) | null = null
@@ -54,6 +57,7 @@ export class LocalStorageStore {
   constructor(persistDir: string) {
     this.baseDir = path.resolve(persistDir)
     this.statePath = path.join(this.baseDir, 'state.json')
+    this.eventLogPath = path.join(this.baseDir, 'events.ndjson')
     this.recordingsDir = path.join(this.baseDir, 'recordings')
   }
 
@@ -112,6 +116,63 @@ export class LocalStorageStore {
     }
   }
 
+  /** Append a durable trade or transfer event to the NDJSON audit log. */
+  appendEvent(entry: EventLogEntry): void {
+    try {
+      fs.mkdirSync(this.baseDir, { recursive: true })
+      // Rotate once if log grows beyond 10 MB so local disk usage stays bounded
+      if (fs.existsSync(this.eventLogPath)) {
+        const stat = fs.statSync(this.eventLogPath)
+        if (stat.size >= MAX_EVENT_LOG_BYTES) {
+          fs.renameSync(this.eventLogPath, `${this.eventLogPath}.1`)
+        }
+      }
+      fs.appendFileSync(this.eventLogPath, `${JSON.stringify(entry)}\n`, {
+        encoding: 'utf8',
+        mode: 0o600,
+      })
+    } catch (err) {
+      console.warn(
+        `[Storage] Failed to append event log: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+  }
+
+  /** Read persisted NDJSON events (newest first), optionally filtered by kind. */
+  readEvents(kind?: 'trade' | 'transfer', limit = 5000): EventLogEntry[] {
+    try {
+      if (!fs.existsSync(this.eventLogPath)) return []
+      const raw = fs.readFileSync(this.eventLogPath, 'utf8')
+      const lines = raw.split('\n')
+      const out: EventLogEntry[] = []
+      for (let i = lines.length - 1; i >= 0 && out.length < limit; i--) {
+        const line = lines[i].trim()
+        if (!line) continue
+        try {
+          const parsed = JSON.parse(line) as EventLogEntry
+          if (!parsed || (parsed.kind !== 'trade' && parsed.kind !== 'transfer')) continue
+          if (kind && parsed.kind !== kind) continue
+          out.push(parsed)
+        } catch {
+          // Skip malformed trailing line if interrupted mid-write
+        }
+      }
+      return out
+    } catch {
+      return []
+    }
+  }
+
+  clearEventLog(): void {
+    try {
+      if (fs.existsSync(this.eventLogPath)) {
+        fs.unlinkSync(this.eventLogPath)
+      }
+    } catch {
+      // Ignore unlink errors
+    }
+  }
+
   listRecordings(): ReplayRecordingMeta[] {
     try {
       if (!fs.existsSync(this.recordingsDir)) return []
@@ -131,6 +192,7 @@ export class LocalStorageStore {
               symbols: rec.symbols,
               frame_count: rec.frame_count,
               builtin: false,
+              has_books: rec.has_books ?? rec.frames.some((f) => Boolean(f.books)),
             })
           }
         } catch {
@@ -163,6 +225,7 @@ export class LocalStorageStore {
       throw new Error(`maximum of ${MAX_RECORDINGS} saved recordings reached`)
     }
     const filePath = this.resolveRecordingPath(cleanId)
+    const hasBooks = recording.has_books ?? recording.frames.some((f) => Boolean(f.books))
     const clean: ReplayRecording = {
       id: cleanId,
       name: String(recording.name).slice(0, 64),
@@ -170,6 +233,7 @@ export class LocalStorageStore {
       symbols: [...recording.symbols],
       frame_count: recording.frames.length,
       builtin: false,
+      has_books: hasBooks,
       frames: recording.frames,
     }
     writeJsonAtomic(filePath, clean)
@@ -180,6 +244,7 @@ export class LocalStorageStore {
       symbols: clean.symbols,
       frame_count: clean.frame_count,
       builtin: false,
+      has_books: hasBooks,
     }
   }
 

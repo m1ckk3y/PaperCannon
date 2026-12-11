@@ -21,6 +21,8 @@ import type {
   SymbolAnalytics,
   Tick,
   TransferRecord,
+  TransferResult,
+  TransferRoutePreview,
 } from './types.ts'
 
 const MAX_TRADES = 200
@@ -181,6 +183,10 @@ export class PaperEngine {
   feesPaidQuote = new Map<string, number>()
   trades: PaperFilledTrade[] = []
   transfers: TransferRecord[] = []
+  private eventHooks: {
+    onTrade?: (trade: PaperFilledTrade) => void
+    onTransfer?: (transfer: TransferRecord) => void
+  } = {}
 
   constructor(private settings: RuntimeSettings) {
     this.enabled = settings.paper_enabled
@@ -247,6 +253,21 @@ export class PaperEngine {
 
   attachConnectors(connectors: Record<string, ExchangeConnector>): void {
     this.connectors = { ...connectors }
+  }
+
+  setEventHooks(hooks: {
+    onTrade?: (trade: PaperFilledTrade) => void
+    onTransfer?: (transfer: TransferRecord) => void
+  }): void {
+    this.eventHooks = { ...this.eventHooks, ...hooks }
+  }
+
+  /** Returns false when an exchange is disabled or currently blocked/in cooldown. */
+  isVenueRebalanceEligible(exchange: string): boolean {
+    const key = exchange.toLowerCase()
+    if (!this.isExchangeEnabled(key)) return false
+    const status = this.connectors[key]?.getHealth?.().status
+    return status !== 'blocked' && status !== 'cooldown'
   }
 
   resolveNotional(): number {
@@ -1052,8 +1073,103 @@ export class PaperEngine {
       }
 
       this.recordEquityPoint(nowMs)
+      this.eventHooks.onTrade?.(trade)
       return trade
     })
+  }
+
+  previewTransferRoute(
+    asset: string,
+    fromExchange: string,
+    toExchange: string,
+  ): TransferRoutePreview {
+    const assetU = asset.trim().toUpperCase()
+    const fromEx = fromExchange.trim().toLowerCase()
+    const toEx = toExchange.trim().toLowerCase()
+    const available = fromEx && assetU ? this.getBalance(fromEx, assetU) : 0
+
+    if (!assetU || !fromEx || !toEx) {
+      return {
+        supported: false,
+        asset: assetU,
+        from_exchange: fromEx,
+        to_exchange: toEx,
+        network: null,
+        fee: 0,
+        min: 0,
+        confirm_sec: 0,
+        available,
+        max_sendable: 0,
+        reason: 'select asset, source exchange, and destination exchange',
+      }
+    }
+    if (fromEx === toEx) {
+      return {
+        supported: false,
+        asset: assetU,
+        from_exchange: fromEx,
+        to_exchange: toEx,
+        network: null,
+        fee: 0,
+        min: 0,
+        confirm_sec: 0,
+        available,
+        max_sendable: 0,
+        reason: 'source and destination exchanges must differ',
+      }
+    }
+
+    const route = this.findTransferRoute(assetU, fromEx, toEx)
+    if (!route) {
+      return {
+        supported: false,
+        asset: assetU,
+        from_exchange: fromEx,
+        to_exchange: toEx,
+        network: null,
+        fee: 0,
+        min: 0,
+        confirm_sec: 0,
+        available,
+        max_sendable: 0,
+        reason: `no shared deposit/withdrawal network for ${assetU} from ${fromEx} to ${toEx}`,
+      }
+    }
+
+    const scale =
+      Number.isFinite(this.transferDelayScale) && this.transferDelayScale > 0
+        ? this.transferDelayScale
+        : 1
+    const confirmSec = this.transferDelayEnabled
+      ? Math.max(1, Math.round(estimateNetworkConfirmSeconds(route.network) * scale))
+      : 0
+    const rawMax = Math.max(0, available - route.fee)
+    const maxSendable = Math.floor(rawMax * 1e8) / 1e8
+
+    return {
+      supported: true,
+      asset: assetU,
+      from_exchange: fromEx,
+      to_exchange: toEx,
+      network: route.network,
+      fee: route.fee,
+      min: route.min,
+      confirm_sec: confirmSec,
+      available,
+      max_sendable: maxSendable,
+    }
+  }
+
+  async transferWithReasonLocked(
+    asset: string,
+    fromExchange: string,
+    toExchange: string,
+    amount: number,
+    nowMs = Date.now(),
+  ): Promise<TransferResult> {
+    return this.mutex.runExclusive(() =>
+      this.transferWithReason(asset, fromExchange, toExchange, amount, nowMs),
+    )
   }
 
   async transferLocked(
@@ -1063,9 +1179,8 @@ export class PaperEngine {
     amount: number,
     nowMs = Date.now(),
   ): Promise<boolean> {
-    return this.mutex.runExclusive(() =>
-      this.transfer(asset, fromExchange, toExchange, amount, nowMs),
-    )
+    const res = await this.transferWithReasonLocked(asset, fromExchange, toExchange, amount, nowMs)
+    return res.ok
   }
 
   transfer(
@@ -1075,20 +1190,52 @@ export class PaperEngine {
     amount: number,
     nowMs = Date.now(),
   ): boolean {
+    return this.transferWithReason(asset, fromExchange, toExchange, amount, nowMs).ok
+  }
+
+  transferWithReason(
+    asset: string,
+    fromExchange: string,
+    toExchange: string,
+    amount: number,
+    nowMs = Date.now(),
+  ): TransferResult {
     this.settleDueTransfers(nowMs)
     const assetU = asset.trim().toUpperCase()
     const fromEx = fromExchange.trim().toLowerCase()
     const toEx = toExchange.trim().toLowerCase()
-    if (!assetU || !fromEx || !toEx || fromEx === toEx) return false
-    if (!Number.isFinite(amount) || amount <= 0) return false
+    if (!assetU || !fromEx || !toEx) {
+      return { ok: false, reason: 'asset, source exchange, and destination exchange are required' }
+    }
+    if (fromEx === toEx) {
+      return { ok: false, reason: 'source and destination exchanges must differ' }
+    }
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return { ok: false, reason: 'amount must be a positive finite number' }
+    }
 
     const route = this.findTransferRoute(assetU, fromEx, toEx)
-    if (!route) return false
-    if (route.min > 0 && amount < route.min) return false
+    if (!route) {
+      return {
+        ok: false,
+        reason: `no shared deposit/withdrawal network for ${assetU} from ${fromEx} to ${toEx}`,
+      }
+    }
+    if (route.min > 0 && amount < route.min) {
+      return {
+        ok: false,
+        reason: `amount ${amount} is below minimum ${route.min} ${assetU} on ${route.network ?? 'default'}`,
+      }
+    }
 
     const sourceBal = this.getBalance(fromEx, assetU)
     const needed = amount + route.fee
-    if (sourceBal + 1e-12 < needed) return false
+    if (sourceBal + 1e-12 < needed) {
+      return {
+        ok: false,
+        reason: `insufficient ${assetU} on ${fromEx}: need ${roundAsset(needed)} (incl. ${route.fee} fee), available ${sourceBal}`,
+      }
+    }
 
     const id = this.nextTransferId++
     const cleanAmount = roundAsset(amount)
@@ -1149,7 +1296,7 @@ export class PaperEngine {
       }
     }
 
-    this.transfers.unshift({
+    const record: TransferRecord = {
       id,
       asset: assetU,
       from_exchange: fromEx,
@@ -1161,11 +1308,13 @@ export class PaperEngine {
       ts: new Date(nowMs).toISOString(),
       eta_ts: etaTs,
       confirm_sec: confirmSec,
-    })
+    }
+    this.transfers.unshift(record)
     if (this.transfers.length > MAX_TRADES) this.transfers.pop()
 
     this.recordEquityPoint(nowMs)
-    return true
+    this.eventHooks.onTransfer?.(record)
+    return { ok: true, transfer: record }
   }
 
   async rebalanceAllLocked(nowMs = Date.now()): Promise<number> {
@@ -1177,11 +1326,11 @@ export class PaperEngine {
     if (this.stopReason() !== null) return 0
     let moved = 0
 
-    // Rebalance USDT across enabled exchanges
-    const enabledExchanges = this.exchanges.filter((e) => this.isExchangeEnabled(e))
-    moved += this.rebalanceAsset('USDT', enabledExchanges, this.notional, nowMs)
+    // Rebalance USDT across enabled and healthy exchanges (skip blocked/cooldown venues)
+    const eligibleExchanges = this.exchanges.filter((e) => this.isVenueRebalanceEligible(e))
+    moved += this.rebalanceAsset('USDT', eligibleExchanges, this.notional, nowMs)
 
-    // Rebalance each seeded base asset across its listing venues
+    // Rebalance each seeded base asset across its healthy listing venues
     const seenAssets = new Set<string>(['USDT'])
     for (const [sym, venuesSet] of this.listedVenues.entries()) {
       if (!this.isSymbolEnabled(sym)) continue
@@ -1191,7 +1340,7 @@ export class PaperEngine {
       const price = this.usdtPrice(base)
       if (price <= 0) continue
       const unit = this.notional / price
-      const venues = [...venuesSet].filter((v) => this.isExchangeEnabled(v))
+      const venues = [...venuesSet].filter((v) => this.isVenueRebalanceEligible(v))
       moved += this.rebalanceAsset(base, venues, unit, nowMs)
     }
 

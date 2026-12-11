@@ -227,6 +227,14 @@
   color: var(--green);
 }
 
+.hero__value--muted {
+  color: var(--ink-strong);
+}
+
+.hero__value--neg {
+  color: var(--red);
+}
+
 .hero__leg {
   font-size: 10px;
   color: var(--ink-muted);
@@ -1013,6 +1021,53 @@ select.paper-transfer__field option {
   font-size: 11px;
 }
 
+.transfer-route-info {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 16px;
+  font-size: 10px;
+  color: var(--ink-muted);
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+}
+
+.transfer-route-info strong {
+  color: var(--ink-strong);
+}
+
+.transfer-route-info--warn {
+  color: var(--amber);
+  background: var(--amber-soft);
+}
+
+.transfer-max-btn {
+  flex: 0 0 auto;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  padding: 2px 7px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-bright);
+  color: var(--accent);
+  cursor: pointer;
+  transition: border-color var(--duration-fast) var(--ease),
+    background-color var(--duration-fast) var(--ease);
+}
+
+.transfer-max-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--surface);
+}
+
+.transfer-max-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 /* ---------- Settings Drawer (Terminal Style) ---------- */
 .drawer-overlay {
   position: fixed;
@@ -1446,6 +1501,10 @@ select.paper-transfer__field option {
   flex-direction: column;
   min-width: 0;
   min-height: 220px;
+}
+
+.workbench-panel[hidden] {
+  display: none;
 }
 
 .workbench-panel > .panel {

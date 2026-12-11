@@ -1,5 +1,6 @@
 import { toExchangeSymbol } from './symbols.ts'
 import type { Tick } from './types.ts'
+import { getVenueDefinition } from './venues.ts'
 
 const WS_LIVE_WINDOW_MS = 30_000
 const RECONNECT_BASE_MS = 2_000
@@ -104,12 +105,60 @@ export function parseBybitWsMessage(
   return [{ exchange: 'bybit', symbol: canon, bid, ask, last, tsMs: nowMs }]
 }
 
-type WsVenueName = 'kraken' | 'gate' | 'bybit'
+export type WsVenueName = 'kraken' | 'gate' | 'bybit'
+
+/** Compute incremental subscribe/unsubscribe symbol sets between previous and desired subscriptions. */
+export function diffSubscriptions(
+  current: ReadonlySet<string>,
+  desired: readonly string[],
+): { added: string[]; removed: string[] } {
+  const desiredSet = new Set(desired)
+  const added: string[] = []
+  const removed: string[] = []
+  for (const sym of desiredSet) {
+    if (!current.has(sym)) added.push(sym)
+  }
+  for (const sym of current) {
+    if (!desiredSet.has(sym)) removed.push(sym)
+  }
+  return { added, removed }
+}
+
+/** Build a venue-specific subscribe or unsubscribe payload string. */
+export function buildWsSubscriptionPayload(
+  venue: WsVenueName,
+  action: 'subscribe' | 'unsubscribe',
+  symbols: string[],
+  nowSec = Math.floor(Date.now() / 1000),
+): string | null {
+  if (symbols.length === 0) return null
+  if (venue === 'kraken') {
+    return JSON.stringify({
+      method: action,
+      params: {
+        channel: 'ticker',
+        symbol: symbols,
+      },
+    })
+  }
+  if (venue === 'gate') {
+    const pairs = symbols.map((s) => toExchangeSymbol(s, 'gate'))
+    return JSON.stringify({
+      time: nowSec,
+      channel: 'spot.tickers',
+      event: action,
+      payload: pairs,
+    })
+  }
+  const args = symbols.map((s) => `tickers.${toExchangeSymbol(s, 'bybit')}`)
+  return JSON.stringify({ op: action, args })
+}
 
 interface VenueWsState {
   socket: WebSocket | null
   reconnectTimer: ReturnType<typeof setTimeout> | null
   pingTimer: ReturnType<typeof setInterval> | null
+  subscribed: Set<string>
   attempts: number
   lastTickMs: number
   connected: boolean
@@ -118,6 +167,9 @@ interface VenueWsState {
 export class ExchangeWsManager {
   private running = false
   private symbols: string[] = []
+  private allowedSymbolsSet = new Set<string>()
+  private gatePairMap = new Map<string, string>()
+  private bybitPairMap = new Map<string, string>()
   private venues = new Map<WsVenueName, VenueWsState>()
 
   constructor(
@@ -130,6 +182,7 @@ export class ExchangeWsManager {
           socket: null,
           reconnectTimer: null,
           pingTimer: null,
+          subscribed: new Set<string>(),
           attempts: 0,
           lastTickMs: 0,
           connected: false,
@@ -138,13 +191,24 @@ export class ExchangeWsManager {
     }
   }
 
+  private rebuildSymbolCaches(symbols: string[]): void {
+    this.symbols = [...symbols]
+    this.allowedSymbolsSet = new Set(symbols)
+    this.gatePairMap = new Map<string, string>()
+    this.bybitPairMap = new Map<string, string>()
+    for (const s of symbols) {
+      this.gatePairMap.set(toExchangeSymbol(s, 'gate'), s)
+      this.bybitPairMap.set(toExchangeSymbol(s, 'bybit'), s)
+    }
+  }
+
   start(symbols: string[]): void {
     if (typeof globalThis.WebSocket !== 'function') return
-    this.symbols = [...symbols]
     if (this.running) {
       this.syncSymbols(symbols)
       return
     }
+    this.rebuildSymbolCaches(symbols)
     this.running = true
     for (const venue of this.venues.keys()) {
       this.connect(venue)
@@ -152,11 +216,11 @@ export class ExchangeWsManager {
   }
 
   syncSymbols(symbols: string[]): void {
-    this.symbols = [...symbols]
+    this.rebuildSymbolCaches(symbols)
     if (!this.running) return
     for (const [venue, st] of this.venues.entries()) {
       if (st.socket && st.connected && st.socket.readyState === globalThis.WebSocket.OPEN) {
-        this.subscribe(venue, st.socket)
+        this.applySubscriptionDiff(venue, st, st.socket)
       }
     }
   }
@@ -186,42 +250,27 @@ export class ExchangeWsManager {
         }
         st.socket = null
       }
+      st.subscribed.clear()
       st.connected = false
     }
   }
 
   private endpoint(venue: WsVenueName): string {
-    if (venue === 'kraken') return 'wss://ws.kraken.com/v2'
-    if (venue === 'gate') return 'wss://api.gateio.ws/ws/v4/'
-    return 'wss://stream.bybit.com/v5/public/spot'
+    return getVenueDefinition(venue)?.wsEndpoint ?? 'wss://ws.kraken.com/v2'
   }
 
-  private subscribe(venue: WsVenueName, ws: WebSocket): void {
-    if (this.symbols.length === 0) return
+  private applySubscriptionDiff(venue: WsVenueName, st: VenueWsState, ws: WebSocket): void {
+    const { added, removed } = diffSubscriptions(st.subscribed, this.symbols)
     try {
-      if (venue === 'kraken') {
-        ws.send(
-          JSON.stringify({
-            method: 'subscribe',
-            params: {
-              channel: 'ticker',
-              symbol: this.symbols,
-            },
-          }),
-        )
-      } else if (venue === 'gate') {
-        const pairs = this.symbols.map((s) => toExchangeSymbol(s, 'gate'))
-        ws.send(
-          JSON.stringify({
-            time: Math.floor(Date.now() / 1000),
-            channel: 'spot.tickers',
-            event: 'subscribe',
-            payload: pairs,
-          }),
-        )
-      } else if (venue === 'bybit') {
-        const args = this.symbols.map((s) => `tickers.${toExchangeSymbol(s, 'bybit')}`)
-        ws.send(JSON.stringify({ op: 'subscribe', args }))
+      if (removed.length > 0) {
+        const unsubPayload = buildWsSubscriptionPayload(venue, 'unsubscribe', removed)
+        if (unsubPayload) ws.send(unsubPayload)
+        for (const sym of removed) st.subscribed.delete(sym)
+      }
+      if (added.length > 0) {
+        const subPayload = buildWsSubscriptionPayload(venue, 'subscribe', added)
+        if (subPayload) ws.send(subPayload)
+        for (const sym of added) st.subscribed.add(sym)
       }
     } catch {
       // Socket might have closed concurrently
@@ -252,7 +301,8 @@ export class ExchangeWsManager {
       }
       st.connected = true
       st.attempts = 0
-      this.subscribe(venue, ws)
+      st.subscribed.clear()
+      this.applySubscriptionDiff(venue, st, ws)
 
       if (st.pingTimer) clearInterval(st.pingTimer)
       st.pingTimer = setInterval(() => {
@@ -284,15 +334,11 @@ export class ExchangeWsManager {
 
       let ticks: Tick[] = []
       if (venue === 'kraken') {
-        ticks = parseKrakenWsMessage(parsed, new Set(this.symbols))
+        ticks = parseKrakenWsMessage(parsed, this.allowedSymbolsSet)
       } else if (venue === 'gate') {
-        const map = new Map<string, string>()
-        for (const s of this.symbols) map.set(toExchangeSymbol(s, 'gate'), s)
-        ticks = parseGateWsMessage(parsed, map)
+        ticks = parseGateWsMessage(parsed, this.gatePairMap)
       } else if (venue === 'bybit') {
-        const map = new Map<string, string>()
-        for (const s of this.symbols) map.set(toExchangeSymbol(s, 'bybit'), s)
-        ticks = parseBybitWsMessage(parsed, map)
+        ticks = parseBybitWsMessage(parsed, this.bybitPairMap)
       }
 
       if (ticks.length > 0) {
@@ -307,6 +353,7 @@ export class ExchangeWsManager {
       if (st.socket !== ws) return
       st.connected = false
       st.socket = null
+      st.subscribed.clear()
       if (st.pingTimer) {
         clearInterval(st.pingTimer)
         st.pingTimer = null

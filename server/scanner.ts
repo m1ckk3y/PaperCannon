@@ -6,6 +6,7 @@ import type {
   ExchangeConnector,
   FeeEstimate,
   OrderBook,
+  RecordedBookSnapshot,
   RecordedFrame,
   RuntimeSettings,
   SpreadResult,
@@ -22,12 +23,14 @@ const WARN_THROTTLE_MS = 60_000
 const OPP_DEDUP_MIN_MS = 10_000
 const OPP_DEDUP_BPS_DELTA = 5
 const MAX_OPP_DEDUP_KEYS = 256
+const DEFAULT_REACTIVE_SCAN_MS = 200
 
 export interface PipelineCallbacks {
   onOpportunity?: (spread: SpreadResult) => void
   onHalt?: (reason: string) => void
   onFrame?: (frame: RecordedFrame) => void
   onStateChange?: () => void
+  onMarketTick?: () => void
 }
 
 export class MarketPipeline {
@@ -38,6 +41,9 @@ export class MarketPipeline {
 
   private bookCache = new Map<string, { tsMs: number; book: OrderBook }>()
   private timer: ReturnType<typeof setTimeout> | null = null
+  private reactiveScanTimer: ReturnType<typeof setTimeout> | null = null
+  private lastScanMs = 0
+  private reactiveThrottleMs: number
   private wsManager: ExchangeWsManager
   private running = false
   private polling = false
@@ -52,16 +58,36 @@ export class MarketPipeline {
     public settings: RuntimeSettings,
     public connectors: Record<string, ExchangeConnector>,
     public paper: PaperEngine,
+    options?: { reactiveThrottleMs?: number },
   ) {
     this.symbols = [...settings.symbols]
+    this.reactiveThrottleMs = options?.reactiveThrottleMs ?? DEFAULT_REACTIVE_SCAN_MS
     this.paper.attachConnectors(connectors)
     this.wsManager = new ExchangeWsManager(new Set(Object.keys(connectors)), (tick) => {
-      this.recordTick(tick)
+      this.ingestWsTick(tick)
     })
   }
 
   setCallbacks(callbacks: PipelineCallbacks): void {
     this.callbacks = { ...this.callbacks, ...callbacks }
+  }
+
+  /** Record a live WebSocket tick and schedule a throttled reactive spread scan. */
+  ingestWsTick(tick: Tick): void {
+    this.recordTick(tick)
+    this.scheduleReactiveScan()
+  }
+
+  private scheduleReactiveScan(): void {
+    if (this.reactiveScanTimer) return
+    const elapsed = Date.now() - this.lastScanMs
+    const waitMs = Math.max(0, this.reactiveThrottleMs - elapsed)
+    this.reactiveScanTimer = setTimeout(() => {
+      this.reactiveScanTimer = null
+      void this.scanPool().then(() => {
+        this.callbacks.onMarketTick?.()
+      })
+    }, waitMs)
   }
 
   exchangeHealth(): Record<string, VenueHealth> {
@@ -224,22 +250,26 @@ export class MarketPipeline {
     })
   }
 
-  removeSymbol(canonical: string): boolean {
-    const idx = this.symbols.indexOf(canonical)
-    if (idx === -1) return false
-    this.symbols.splice(idx, 1)
-    this.pool.delete(canonical)
-    this.dropSymbol(canonical)
-    this.paper.removeSymbolState(canonical)
-    this.wsManager.syncSymbols(this.symbols)
-    const suffix = `:${canonical}`
-    for (const key of this.bookCache.keys()) {
-      if (key.endsWith(suffix)) {
-        this.bookCache.delete(key)
+  async removeSymbol(canonical: string): Promise<boolean> {
+    return this.opMutex.runExclusive(async () => {
+      const idx = this.symbols.indexOf(canonical)
+      if (idx === -1) return false
+      this.symbols.splice(idx, 1)
+      this.pool.delete(canonical)
+      this.dropSymbol(canonical)
+      await this.paper.runExclusive(() => {
+        this.paper.removeSymbolState(canonical)
+      })
+      this.wsManager.syncSymbols(this.symbols)
+      const suffix = `:${canonical}`
+      for (const key of this.bookCache.keys()) {
+        if (key.endsWith(suffix)) {
+          this.bookCache.delete(key)
+        }
       }
-    }
-    this.callbacks.onStateChange?.()
-    return true
+      this.callbacks.onStateChange?.()
+      return true
+    })
   }
 
   dropSymbol(symbol: string): void {
@@ -283,6 +313,10 @@ export class MarketPipeline {
     if (this.timer) {
       clearTimeout(this.timer)
       this.timer = null
+    }
+    if (this.reactiveScanTimer) {
+      clearTimeout(this.reactiveScanTimer)
+      this.reactiveScanTimer = null
     }
   }
 
@@ -357,6 +391,7 @@ export class MarketPipeline {
       }
       await Promise.allSettled(tasks)
       await this.scanPool()
+      this.callbacks.onMarketTick?.()
     } finally {
       this.polling = false
     }
@@ -421,6 +456,7 @@ export class MarketPipeline {
   async scanPool(): Promise<void> {
     await this.scanMutex.runExclusive(async () => {
       const nowMs = Date.now()
+      this.lastScanMs = nowMs
       // Settle any on-chain in-flight transfers whose confirmation ETA elapsed
       const settled = await this.paper.runExclusive(() => this.paper.settleDueTransfers(nowMs))
       let stateMutated = settled > 0
@@ -430,6 +466,7 @@ export class MarketPipeline {
       const watchedSymbols = [...this.symbols]
 
       const frameTicks: RecordedFrame['ticks'] = {}
+      const frameBooks: Record<string, Record<string, RecordedBookSnapshot>> = {}
 
       for (const symbol of watchedSymbols) {
         if (!this.symbols.includes(symbol)) continue
@@ -488,6 +525,13 @@ export class MarketPipeline {
               if (b) realBooks.set(ex, b)
             }),
           )
+          for (const [ex, b] of realBooks.entries()) {
+            if (!frameBooks[symbol]) frameBooks[symbol] = {}
+            frameBooks[symbol][ex] = {
+              bids: b.bids.slice(0, 5),
+              asks: b.asks.slice(0, 5),
+            }
+          }
           results = results.map((r) => {
             if (r.net_bps <= this.settings.net_bps_threshold) return r
             const bBook = realBooks.get(r.buy_exchange)
@@ -555,7 +599,11 @@ export class MarketPipeline {
       }
 
       if (Object.keys(frameTicks).length > 0) {
-        this.callbacks.onFrame?.({ tsMs: nowMs, ticks: frameTicks })
+        const frame: RecordedFrame =
+          Object.keys(frameBooks).length > 0
+            ? { tsMs: nowMs, ticks: frameTicks, books: frameBooks }
+            : { tsMs: nowMs, ticks: frameTicks }
+        this.callbacks.onFrame?.(frame)
       }
 
       const haltReason = this.paper.stopReason()

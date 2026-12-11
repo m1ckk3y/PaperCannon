@@ -108,6 +108,7 @@ export interface RecordingStatus {
   name: string
   frame_count: number
   started_at: string | null
+  max_frames?: number
 }
 
 export interface ReplayRecordingMeta {
@@ -117,6 +118,7 @@ export interface ReplayRecordingMeta {
   symbols: string[]
   frame_count: number
   builtin: boolean
+  has_books?: boolean
 }
 
 export interface ReplayRunResult {
@@ -133,9 +135,35 @@ export interface ReplayRunResult {
   avg_net_bps: number
   total_volume_quote: number
   transfers_count: number
+  latency_missed_fills?: number
+  partial_fills?: number
+  one_leg_risk_events?: number
+  used_orderbook_depth?: boolean
   equity_curve: EquityPoint[]
   by_symbol: SymbolAnalytics[]
   by_route: RouteAnalytics[]
+}
+
+export interface TransferRoutePreview {
+  supported: boolean
+  asset: string
+  from_exchange: string
+  to_exchange: string
+  network: string | null
+  fee: number
+  min: number
+  confirm_sec: number
+  available: number
+  max_sendable: number
+  reason?: string
+}
+
+export interface MarketDeltaEvent {
+  now: string
+  ticks: Record<string, Record<string, TickSnapshot>>
+  spreads: Record<string, Spread[]>
+  exchange_health?: Record<string, VenueHealth>
+  recording?: RecordingStatus
 }
 
 export interface PaperTransfer {
@@ -223,6 +251,7 @@ export interface Preset {
 export interface ArbState {
   now: string
   exchanges: string[]
+  exchange_labels?: Record<string, string>
   symbols: string[]
   threshold_bps: string
   ticks: Record<string, Record<string, TickSnapshot>>

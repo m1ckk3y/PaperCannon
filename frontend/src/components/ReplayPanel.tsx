@@ -1,11 +1,11 @@
-import { memo, useCallback, useEffect, useState } from 'react'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import type {
   Preset,
   RecordingStatus,
   ReplayRecordingMeta,
   ReplayRunResult,
 } from '../types.ts'
-import { fmt, safeJson } from '../utils/format.ts'
+import { fetchWithTimeout, fmt, parseBool, safeJson } from '../utils/format.ts'
 import { EquityCurveChart } from './AnalyticsPanel.tsx'
 import { SectionHeading } from './Common.tsx'
 
@@ -32,10 +32,15 @@ export const ReplayPanel = memo(function ReplayPanel({
   const [notionalPct, setNotionalPct] = useState('0.37')
   const [autoRebalance, setAutoRebalance] = useState(true)
   const [transferDelays, setTransferDelays] = useState(false)
+  const [useL2Depth, setUseL2Depth] = useState(true)
+  const [latencyRecheck, setLatencyRecheck] = useState(false)
+  const [slippageStressBps, setSlippageStressBps] = useState('0')
   const [recordName, setRecordName] = useState('')
   const [busy, setBusy] = useState(false)
+  const busyRef = useRef(false)
   const [error, setError] = useState<string | null>(null)
   const [runs, setRuns] = useState<CompareRun[]>([])
+  const prevRecordingActiveRef = useRef<boolean>(false)
 
   const loadRecordings = useCallback(async () => {
     try {
@@ -67,18 +72,43 @@ export const ReplayPanel = memo(function ReplayPanel({
     }
   }, [])
 
+  // Refresh saved recordings automatically if the live recorder stops (e.g. hit 600-frame auto-save cap)
+  useEffect(() => {
+    const isActive = Boolean(recordingStatus?.active)
+    if (prevRecordingActiveRef.current && !isActive) {
+      void loadRecordings()
+    }
+    prevRecordingActiveRef.current = isActive
+  }, [recordingStatus?.active, loadRecordings])
+
+  function handlePresetChange(nextName: string) {
+    setPresetName(nextName)
+    if (!nextName) return
+    const preset = presets.find((p) => p.name === nextName)
+    if (!preset) return
+    const ps = preset.settings
+    setThresholdBps(ps.threshold_bps ?? '')
+    setNotionalPct(ps.notional_pct ?? '')
+    const rebal = parseBool(ps.auto_rebalance)
+    if (rebal !== null) setAutoRebalance(rebal)
+    const delays = parseBool(ps.transfer_delay_enabled)
+    if (delays !== null) setTransferDelays(delays)
+  }
+
   async function toggleRecording() {
+    if (busyRef.current) return
+    busyRef.current = true
     setBusy(true)
     setError(null)
     try {
       if (recordingStatus?.active) {
-        const res = await fetch('/api/replay/record/stop', { method: 'POST' })
+        const res = await fetchWithTimeout('/api/replay/record/stop', { method: 'POST' })
         const data = await safeJson<{ detail?: string; meta?: ReplayRecordingMeta }>(res)
         if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
         await loadRecordings()
         if (data.meta?.id) setSelectedId(data.meta.id)
       } else {
-        const res = await fetch('/api/replay/record/start', {
+        const res = await fetchWithTimeout('/api/replay/record/start', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ name: recordName.trim() || undefined }),
@@ -91,18 +121,21 @@ export const ReplayPanel = memo(function ReplayPanel({
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
+      busyRef.current = false
       setBusy(false)
     }
   }
 
   async function deleteSelectedRecording() {
-    if (!selectedId || selectedId === 'sample-volatile-session') return
+    if (busyRef.current || !selectedId || selectedId === 'sample-volatile-session') return
+    busyRef.current = true
     setBusy(true)
     setError(null)
     try {
-      const res = await fetch(`/api/replay/recordings/${encodeURIComponent(selectedId)}`, {
-        method: 'DELETE',
-      })
+      const res = await fetchWithTimeout(
+        `/api/replay/recordings/${encodeURIComponent(selectedId)}`,
+        { method: 'DELETE' },
+      )
       const data = await safeJson<{ detail?: string }>(res)
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
       setSelectedId('sample-volatile-session')
@@ -110,23 +143,32 @@ export const ReplayPanel = memo(function ReplayPanel({
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
+      busyRef.current = false
       setBusy(false)
     }
   }
 
   async function runBacktest(e: React.FormEvent) {
     e.preventDefault()
+    if (busyRef.current) return
+    busyRef.current = true
     setBusy(true)
     setError(null)
     try {
       const overrides: Record<string, unknown> = {
         auto_rebalance: autoRebalance,
         transfer_delay_enabled: transferDelays,
+        use_orderbook_depth: useL2Depth,
+        simulate_latency_recheck: latencyRecheck,
       }
       if (thresholdBps.trim()) overrides.threshold_bps = Number(thresholdBps)
       if (notionalPct.trim()) overrides.notional_pct = Number(notionalPct)
+      const stressVal = Number(slippageStressBps.trim() || '0')
+      if (Number.isFinite(stressVal) && stressVal > 0) {
+        overrides.slippage_stress_bps = stressVal
+      }
 
-      const res = await fetch('/api/replay/run', {
+      const res = await fetchWithTimeout('/api/replay/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -140,9 +182,13 @@ export const ReplayPanel = memo(function ReplayPanel({
 
       const labelParts = [
         presetName ? `preset:${presetName}` : `thr:${thresholdBps || 'def'}bps`,
+        notionalPct.trim() ? `sz:${Math.round(Number(notionalPct) * 100)}%` : null,
+        useL2Depth ? 'L2' : 'top',
         transferDelays ? 'delays:on' : 'delays:off',
-        autoRebalance ? 'rebal:on' : 'rebal:off',
-      ]
+        latencyRecheck ? 'lat:on' : null,
+        stressVal > 0 ? `+${stressVal}bps` : null,
+      ].filter(Boolean)
+
       setRuns((prev) => [
         { ...data, runId: Date.now(), label: labelParts.join(' · ') },
         ...prev.slice(0, 7),
@@ -150,6 +196,7 @@ export const ReplayPanel = memo(function ReplayPanel({
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
+      busyRef.current = false
       setBusy(false)
     }
   }
@@ -164,7 +211,7 @@ export const ReplayPanel = memo(function ReplayPanel({
         right={
           <span className="panel__hint">
             {recordingStatus?.active
-              ? `REC · ${recordingStatus.frame_count} frames`
+              ? `REC · ${recordingStatus.frame_count}/${recordingStatus.max_frames ?? 600} frames`
               : `${recordings.length} recordings`}
           </span>
         }
@@ -218,6 +265,7 @@ export const ReplayPanel = memo(function ReplayPanel({
                   onClick={() => void deleteSelectedRecording()}
                   disabled={busy}
                   title="Delete recording"
+                  aria-label={`Delete recording ${activeRec.name}`}
                 >
                   ×
                 </button>
@@ -231,7 +279,7 @@ export const ReplayPanel = memo(function ReplayPanel({
               className="paper-transfer__field"
               aria-label="Backtest preset"
               value={presetName}
-              onChange={(e) => setPresetName(e.target.value)}
+              onChange={(e) => handlePresetChange(e.target.value)}
             >
               <option value="">Custom overrides</option>
               {presets.map((p) => (
@@ -247,6 +295,7 @@ export const ReplayPanel = memo(function ReplayPanel({
             <input
               type="text"
               className="paper-transfer__field mono"
+              placeholder="def"
               value={thresholdBps}
               onChange={(e) => setThresholdBps(e.target.value)}
               inputMode="decimal"
@@ -258,8 +307,21 @@ export const ReplayPanel = memo(function ReplayPanel({
             <input
               type="text"
               className="paper-transfer__field mono"
+              placeholder="def"
               value={notionalPct}
               onChange={(e) => setNotionalPct(e.target.value)}
+              inputMode="decimal"
+            />
+          </label>
+
+          <label className="replay-field replay-field--sm">
+            <span>Stress bps</span>
+            <input
+              type="text"
+              className="paper-transfer__field mono"
+              placeholder="0"
+              value={slippageStressBps}
+              onChange={(e) => setSlippageStressBps(e.target.value)}
               inputMode="decimal"
             />
           </label>
@@ -280,6 +342,24 @@ export const ReplayPanel = memo(function ReplayPanel({
               onChange={(e) => setTransferDelays(e.target.checked)}
             />
             <span>Chain delays</span>
+          </label>
+
+          <label className="replay-check">
+            <input
+              type="checkbox"
+              checked={useL2Depth}
+              onChange={(e) => setUseL2Depth(e.target.checked)}
+            />
+            <span>L2 depth</span>
+          </label>
+
+          <label className="replay-check">
+            <input
+              type="checkbox"
+              checked={latencyRecheck}
+              onChange={(e) => setLatencyRecheck(e.target.checked)}
+            />
+            <span>Latency</span>
           </label>
 
           <button type="submit" className="btn btn--primary" disabled={busy}>
@@ -312,19 +392,28 @@ export const ReplayPanel = memo(function ReplayPanel({
               <span className="kpi-cell__val num">
                 {latest.trades_count} · {fmt(latest.win_rate, 0)}%
               </span>
-              <span className="kpi-cell__sub">{latest.transfers_count} transfers</span>
+              <span className="kpi-cell__sub">
+                {latest.transfers_count} transfers
+                {(latest.partial_fills ?? 0) > 0 ? ` · ${latest.partial_fills} partial` : ''}
+              </span>
             </div>
             <div className="kpi-cell">
               <span className="kpi-cell__label">Avg net spread</span>
               <span className="kpi-cell__val num pos">+{fmt(latest.avg_net_bps, 1)} bps</span>
-              <span className="kpi-cell__sub">{latest.frames_processed} frames</span>
+              <span className="kpi-cell__sub">
+                {latest.frames_processed}f · {latest.used_orderbook_depth ? 'L2 book' : 'top-of-book'}
+              </span>
             </div>
             <div className="kpi-cell">
               <span className="kpi-cell__label">Max drawdown</span>
               <span className={`kpi-cell__val num ${latest.max_drawdown > 0 ? 'neg' : ''}`}>
                 -{fmt(latest.max_drawdown, 2)}
               </span>
-              <span className="kpi-cell__sub">USDT</span>
+              <span className="kpi-cell__sub">
+                {(latest.latency_missed_fills ?? 0) > 0
+                  ? `${latest.latency_missed_fills} missed · ${latest.one_leg_risk_events ?? 0} 1-leg`
+                  : 'USDT'}
+              </span>
             </div>
             <div className="kpi-cell">
               <span className="kpi-cell__label">Volume</span>
@@ -346,6 +435,7 @@ export const ReplayPanel = memo(function ReplayPanel({
                     <tr>
                       <th>Configuration</th>
                       <th className="data-table__num">Trades</th>
+                      <th className="data-table__num">Missed</th>
                       <th className="data-table__num">Gross</th>
                       <th className="data-table__num">Rebal</th>
                       <th className="data-table__num">Net PnL</th>
@@ -357,6 +447,9 @@ export const ReplayPanel = memo(function ReplayPanel({
                       <tr key={r.runId}>
                         <td className="mono">{r.label}</td>
                         <td className="data-table__num num">{r.trades_count}</td>
+                        <td className="data-table__num num muted">
+                          {r.latency_missed_fills ?? 0}
+                        </td>
                         <td className="data-table__num num">{fmt(r.gross_pnl, 2)}</td>
                         <td className="data-table__num num muted">-{fmt(r.rebalance_cost, 2)}</td>
                         <td className={`data-table__num num ${r.net_pnl >= 0 ? 'pos' : 'neg'}`}>

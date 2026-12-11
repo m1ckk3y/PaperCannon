@@ -16,13 +16,16 @@ import {
   VenueBackoff,
 } from './exchanges.ts'
 import { filterOutlierPrices, PaperEngine } from './paper.ts'
-import { BUILTIN_RECORDING, runReplayBacktest } from './replay.ts'
+import { BUILTIN_RECORDING, MarketRecorder, runReplayBacktest } from './replay.ts'
 import { MarketPipeline } from './scanner.ts'
 import { computeSpread, crossingSpreads, estimateSlippage, THIN_BOOK_SLIPPAGE } from './spread.ts'
 import { LocalStorageStore, validateRecordingId } from './storage.ts'
 import { normalizeSymbol, parseSymbol, toExchangeSymbol } from './symbols.ts'
-import type { ExchangeConnector, OrderBook, Tick } from './types.ts'
+import type { ExchangeConnector, OrderBook, ReplayRecording, Tick } from './types.ts'
+import { getVenueLabels, VENUE_REGISTRY } from './venues.ts'
 import {
+  buildWsSubscriptionPayload,
+  diffSubscriptions,
   parseBybitWsMessage,
   parseGateWsMessage,
   parseKrakenWsMessage,
@@ -316,12 +319,12 @@ test('rebalanceFlags skips assets with unknown USDT price and routeFeeCeilingBlo
   assert.equal(paper.routeFeeCeilingBlock('ETH/USDT', 'gate', 'kraken'), null)
 })
 
-test('MarketPipeline.recordTick does not resurrect removed symbols and prunes caches', () => {
+test('MarketPipeline.recordTick does not resurrect removed symbols and prunes caches', async () => {
   const settings = createDefaultSettings()
   const paper = new PaperEngine(settings)
   const pipeline = new MarketPipeline(settings, {}, paper)
 
-  assert.equal(pipeline.removeSymbol('SOL/USDT'), true)
+  assert.equal(await pipeline.removeSymbol('SOL/USDT'), true)
   pipeline.recordTick({
     exchange: 'gate',
     symbol: 'SOL/USDT',
@@ -1034,6 +1037,349 @@ test('rebalanceAsset prevents floating-point floor ping-pong when transfer delay
   assert.ok(off.net_pnl > 0, `expected positive net PnL without delays, got ${off.net_pnl}`)
   assert.ok(on.net_pnl > 0, `expected positive net PnL with delays, got ${on.net_pnl}`)
 })
+
+test('VENUE_REGISTRY drives exchange labels, defaults, and symbol formatting consistently', () => {
+  const labels = getVenueLabels()
+  assert.equal(VENUE_REGISTRY.length, 6)
+  for (const venue of VENUE_REGISTRY) {
+    assert.equal(labels[venue.id], venue.label)
+    const formatted = toExchangeSymbol('BTC/USDT', venue.id)
+    const expectedRaw = `BTC${venue.symbolSeparator}USDT`
+    assert.equal(formatted, venue.lowercaseSymbol ? expectedRaw.toLowerCase() : expectedRaw)
+  }
+})
+
+test('WebSocket incremental subscription diffing emits subscribe and unsubscribe payloads', () => {
+  const current = new Set(['BTC/USDT', 'ETH/USDT'])
+  const diff = diffSubscriptions(current, ['ETH/USDT', 'SOL/USDT'])
+  assert.deepEqual(diff.added, ['SOL/USDT'])
+  assert.deepEqual(diff.removed, ['BTC/USDT'])
+
+  const krakenUnsub = JSON.parse(buildWsSubscriptionPayload('kraken', 'unsubscribe', diff.removed)!)
+  assert.equal(krakenUnsub.method, 'unsubscribe')
+  assert.deepEqual(krakenUnsub.params.symbol, ['BTC/USDT'])
+
+  const gateSub = JSON.parse(buildWsSubscriptionPayload('gate', 'subscribe', diff.added, 1700)!)
+  assert.equal(gateSub.event, 'subscribe')
+  assert.deepEqual(gateSub.payload, ['SOL_USDT'])
+
+  const bybitUnsub = JSON.parse(buildWsSubscriptionPayload('bybit', 'unsubscribe', diff.removed)!)
+  assert.equal(bybitUnsub.op, 'unsubscribe')
+  assert.deepEqual(bybitUnsub.args, ['tickers.BTCUSDT'])
+
+  assert.equal(buildWsSubscriptionPayload('kraken', 'subscribe', []), null)
+})
+
+test('MarketPipeline.ingestWsTick triggers throttled reactive scan without waiting for REST pollOnce', async () => {
+  const settings = createDefaultSettings()
+  settings.symbols = ['BTC/USDT']
+  settings.net_bps_threshold = 10
+  settings.opportunity_cooldown = 0
+  const paper = new PaperEngine(settings)
+  paper.enabled = false
+
+  let marketDeltaCallbacks = 0
+  const pipeline = new MarketPipeline(settings, {}, paper, { reactiveThrottleMs: 15 })
+  pipeline.setCallbacks({
+    onMarketTick: () => {
+      marketDeltaCallbacks += 1
+    },
+  })
+
+  const now = Date.now()
+  pipeline.ingestWsTick({ exchange: 'gate', symbol: 'BTC/USDT', bid: 99.9, ask: 100, last: 100, tsMs: now })
+  pipeline.ingestWsTick({ exchange: 'kraken', symbol: 'BTC/USDT', bid: 102.5, ask: 102.6, last: 102.5, tsMs: now })
+
+  // Wait for throttled reactive scan to fire
+  await new Promise((r) => setTimeout(r, 60))
+  pipeline.stop()
+
+  assert.ok(marketDeltaCallbacks >= 1, 'reactive scan must emit onMarketTick callback')
+  const spreads = pipeline.pairSpreads.get('BTC/USDT') ?? []
+  assert.ok(spreads.length > 0, 'reactive WS scan must compute spreads without calling pollOnce')
+  assert.ok(pipeline.opportunities.length >= 1, 'reactive WS scan must record crossing opportunity')
+})
+
+test('MarketPipeline serializes concurrent addSymbol and removeSymbol under opMutex', async () => {
+  const settings = createDefaultSettings()
+  settings.symbols = ['BTC/USDT']
+  const paper = new PaperEngine(settings)
+  paper.enabled = false
+
+  const slowConn: ExchangeConnector = {
+    name: 'gate',
+    getTicker: async (sym) => {
+      await new Promise((r) => setTimeout(r, 25))
+      return { exchange: 'gate', symbol: sym, bid: 10, ask: 10.1, last: 10.05, tsMs: Date.now() }
+    },
+    getOrderbook: async (sym) => ({
+      exchange: 'gate',
+      symbol: sym,
+      bids: [{ price: 10, size: 100 }],
+      asks: [{ price: 10.1, size: 100 }],
+    }),
+  }
+  const pipeline = new MarketPipeline(settings, { gate: slowConn }, paper)
+
+  const addPromise = pipeline.addSymbol('LINK/USDT')
+  const removePromise = pipeline.removeSymbol('LINK/USDT')
+  const [added, removed] = await Promise.all([addPromise, removePromise])
+
+  assert.equal(added, true)
+  assert.equal(removed, true)
+  assert.equal(pipeline.symbols.includes('LINK/USDT'), false)
+  assert.equal(pipeline.pool.has('LINK/USDT'), false)
+})
+
+test('POST /api/paper/pause and /resume persist paper_enabled across restarts', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'papercannon-pause-'))
+  try {
+    const app1 = createApiApp({ persistDir: tmpDir })
+    const server = await new Promise<ReturnType<typeof app1.app.listen>>((resolve) => {
+      const s = app1.app.listen(0, '127.0.0.1', () => resolve(s))
+    })
+    const { port } = server.address() as AddressInfo
+    const base = `http://127.0.0.1:${port}`
+
+    try {
+      const pauseRes = await fetch(`${base}/api/paper/pause`, { method: 'POST' })
+      assert.equal(pauseRes.status, 200)
+      assert.equal(app1.paper.enabled, false)
+      assert.equal(app1.settings.paper_enabled, false)
+      app1.flushPersist()
+
+      const app2 = createApiApp({ persistDir: tmpDir })
+      assert.equal(app2.paper.enabled, false, 'paused state must survive restart')
+      assert.equal(app2.settings.paper_enabled, false)
+
+      const resumeRes = await fetch(`${base}/api/paper/resume`, { method: 'POST' })
+      assert.equal(resumeRes.status, 200)
+      assert.equal(app1.paper.enabled, true)
+      assert.equal(app1.settings.paper_enabled, true)
+      app1.flushPersist()
+
+      const app3 = createApiApp({ persistDir: tmpDir })
+      assert.equal(app3.paper.enabled, true, 'resumed state must survive restart')
+    } finally {
+      app1.closeStreams()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('health-aware rebalanceAll skips blocked and cooldown venues', () => {
+  const settings = createDefaultSettings()
+  settings.paper_rebalance_buffer_trades = 1
+  settings.paper_rebalance_target_trades = 3
+  settings.paper_trade_notional = 100
+  settings.paper_notional_pct = null
+  const paper = new PaperEngine(settings)
+  paper.seed(['gate', 'kraken', 'bybit'])
+
+  const makeConn = (name: string, status: 'ok' | 'cooldown' | 'blocked'): ExchangeConnector => ({
+    name,
+    getTicker: async () => ({ exchange: name, symbol: 'BTC/USDT', bid: 100, ask: 101, last: 100, tsMs: Date.now() }),
+    getOrderbook: async () => ({ exchange: name, symbol: 'BTC/USDT', bids: [], asks: [] }),
+    getHealth: () => ({
+      exchange: name,
+      status,
+      transport: 'rest',
+      latency_ms: 40,
+      last_ok_ts: new Date().toISOString(),
+      cooldown_until: status === 'cooldown' ? new Date(Date.now() + 8000).toISOString() : null,
+      last_error: status === 'ok' ? null : 'simulated outage',
+    }),
+  })
+  paper.attachConnectors({
+    gate: makeConn('gate', 'blocked'),
+    kraken: makeConn('kraken', 'ok'),
+    bybit: makeConn('bybit', 'ok'),
+  })
+
+  // bybit is depleted; gate has huge surplus (cheaper route to bybit via aptos $0.04) but is blocked
+  paper.setBalance('bybit', 'USDT', 0)
+  paper.setBalance('gate', 'USDT', 5000)
+  paper.setBalance('kraken', 'USDT', 600)
+
+  const moved = paper.rebalanceAll()
+  assert.equal(moved, 1)
+  assert.equal(paper.transfers[0].from_exchange, 'kraken', 'must skip blocked gate donor and pull from healthy kraken')
+  assert.equal(paper.transfers[0].to_exchange, 'bybit')
+
+  // If the depleted venue itself is in cooldown, do not send funds to it
+  paper.attachConnectors({
+    gate: makeConn('gate', 'blocked'),
+    kraken: makeConn('kraken', 'ok'),
+    bybit: makeConn('bybit', 'cooldown'),
+  })
+  paper.setBalance('bybit', 'USDT', 0)
+  paper.setBalance('kraken', 'USDT', 800)
+  assert.equal(paper.rebalanceAll(), 0, 'must not refill a venue currently in cooldown')
+})
+
+test('transferWithReason and GET /api/paper/transfer-route return specific route metadata and rejection reasons', async () => {
+  const { app, paper, closeStreams } = createApiApp()
+  paper.seed(['gate', 'kraken', 'bybit'])
+
+  const sameEx = paper.transferWithReason('USDT', 'gate', 'gate', 50)
+  assert.equal(sameEx.ok, false)
+  assert.match(sameEx.reason ?? '', /differ/i)
+
+  const noRoute = paper.transferWithReason('PEARL', 'gate', 'bybit', 10)
+  assert.equal(noRoute.ok, false)
+  assert.match(noRoute.reason ?? '', /no shared/i)
+
+  const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s))
+  })
+  const { port } = server.address() as AddressInfo
+  const base = `http://127.0.0.1:${port}`
+
+  try {
+    const routeRes = await fetch(`${base}/api/paper/transfer-route?asset=USDT&from=gate&to=bybit`)
+    assert.equal(routeRes.status, 200)
+    const routeBody = (await routeRes.json()) as {
+      supported: boolean
+      network: string | null
+      fee: number
+      max_sendable: number
+    }
+    assert.equal(routeBody.supported, true)
+    assert.equal(routeBody.network, 'aptos')
+    assert.equal(routeBody.fee, 0.04)
+    assert.ok(routeBody.max_sendable > 999)
+
+    const badTransfer = await fetch(`${base}/api/paper/transfer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ asset: 'USDT', from_exchange: 'gate', to_exchange: 'kraken', amount: 50000 }),
+    })
+    assert.equal(badTransfer.status, 400)
+    const badBody = (await badTransfer.json()) as { detail: string }
+    assert.match(badBody.detail, /insufficient/i)
+  } finally {
+    closeStreams()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+})
+
+test('MarketRecorder auto-saves and stops cleanly upon hitting maxFrames cap', () => {
+  let saved: ReplayRecording | null = null
+  const recorder = new MarketRecorder({
+    maxFrames: 3,
+    onAutoStop: (rec) => {
+      saved = rec
+    },
+  })
+  recorder.start('cap-test')
+  const dummyFrame = {
+    tsMs: Date.now(),
+    ticks: { 'BTC/USDT': { gate: { bid: 100, ask: 100.1, last: 100.05 } } },
+  }
+  recorder.captureFrame(dummyFrame)
+  recorder.captureFrame(dummyFrame)
+  assert.equal(recorder.status().active, true)
+  recorder.captureFrame(dummyFrame)
+  assert.equal(recorder.status().active, false, 'recorder must auto-stop at maxFrames cap')
+  assert.ok(saved !== null, 'onAutoStop callback must receive completed recording')
+  assert.equal((saved as ReplayRecording).frame_count, 3)
+})
+
+test('L2 order-book replay backtester models depth slippage, latency re-check, and slippage stress', async () => {
+  const settings = createDefaultSettings()
+  const baseRun = await runReplayBacktest(BUILTIN_RECORDING, settings, {
+    threshold_bps: 15,
+    auto_rebalance: true,
+    transfer_delay_enabled: false,
+    use_orderbook_depth: true,
+    simulate_latency_recheck: false,
+    slippage_stress_bps: 0,
+  })
+  const stressedRun = await runReplayBacktest(BUILTIN_RECORDING, settings, {
+    threshold_bps: 15,
+    auto_rebalance: true,
+    transfer_delay_enabled: false,
+    use_orderbook_depth: true,
+    simulate_latency_recheck: true,
+    execution_latency_ms: 300,
+    slippage_stress_bps: 35,
+  })
+  assert.equal(baseRun.used_orderbook_depth, true)
+  assert.equal(stressedRun.used_orderbook_depth, true)
+  assert.ok(
+    stressedRun.net_pnl < baseRun.net_pnl,
+    `slippage stress + latency re-check (${stressedRun.net_pnl}) must yield lower PnL than clean run (${baseRun.net_pnl})`,
+  )
+  assert.ok(
+    stressedRun.latency_missed_fills >= 0 && stressedRun.partial_fills >= 0 && stressedRun.one_leg_risk_events >= 0,
+  )
+})
+
+test('append-only NDJSON event log persists transfers and exposes source=log via /api/export', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'papercannon-log-'))
+  try {
+    const { app, paper, closeStreams } = createApiApp({ persistDir: tmpDir })
+    paper.seed(['gate', 'kraken'])
+    assert.equal(paper.transfer('USDT', 'gate', 'kraken', 75), true)
+
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s))
+    })
+    const { port } = server.address() as AddressInfo
+    const base = `http://127.0.0.1:${port}`
+
+    try {
+      const res = await fetch(`${base}/api/export?dataset=transfers&format=json&source=log`)
+      assert.equal(res.status, 200)
+      const items = (await res.json()) as Array<{ amount: number; from_exchange: string; to_exchange: string }>
+      assert.equal(items.length, 1)
+      assert.equal(items[0].amount, 75)
+      assert.equal(items[0].from_exchange, 'gate')
+      assert.equal(items[0].to_exchange, 'kraken')
+    } finally {
+      closeStreams()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('SSE stream emits initial full snapshot followed by compact named event: market delta frames', async () => {
+  const { app, closeStreams } = createApiApp()
+  const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s))
+  })
+  const { port } = server.address() as AddressInfo
+  const base = `http://127.0.0.1:${port}`
+
+  const sseController = new AbortController()
+  try {
+    const sseRes = await fetch(`${base}/api/stream`, { signal: sseController.signal })
+    assert.equal(sseRes.status, 200)
+    const reader = sseRes.body!.getReader()
+    const decoder = new TextDecoder()
+
+    // First chunk: full state unnamed frame
+    const first = await reader.read()
+    const firstText = decoder.decode(first.value)
+    assert.match(firstText, /^data: \{/)
+    assert.match(firstText, /"exchange_labels"/)
+
+    // Second chunk (1s periodic delta): named `event: market` frame without paper history
+    const second = await reader.read()
+    const secondText = decoder.decode(second.value)
+    assert.match(secondText, /event: market\ndata: \{/)
+    assert.equal(secondText.includes('"transfers"'), false, 'market delta must omit heavy paper history')
+    sseController.abort()
+  } finally {
+    closeStreams()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+})
+
 
 
 

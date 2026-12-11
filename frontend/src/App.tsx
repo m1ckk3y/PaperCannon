@@ -8,13 +8,14 @@ import { ReplayPanel } from './components/ReplayPanel.tsx'
 import { SettingsDrawer } from './components/SettingsDrawer.tsx'
 import { TickersPanel } from './components/TickersPanel.tsx'
 import { TradesPanel } from './components/TradesPanel.tsx'
-import type { ArbState, Spread } from './types.ts'
-import { num, safeJson } from './utils/format.ts'
+import type { ArbState, MarketDeltaEvent, Spread } from './types.ts'
+import { fetchWithTimeout, num, safeJson, setExchangeLabels } from './utils/format.ts'
 import { playHaltAlert, playOpportunityAlert } from './utils/sound.ts'
 
 const DEFAULT_SYMBOLS = ['BTC/USDT', 'ETH/USDT', 'SOL/USDT']
 const EMPTY_LIST: string[] = []
 const EMPTY_OPPS: Spread[] = []
+const SSE_RETRY_INTERVAL_MS = 15_000
 
 type WorkbenchTab = 'trades' | 'opportunities' | 'analytics' | 'backtest'
 
@@ -35,6 +36,11 @@ export default function App() {
   const [toggleBusy, setToggleBusy] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const settingsBtnRef = useRef<HTMLButtonElement | null>(null)
+
+  // Synchronous ref locks prevent duplicate mutations within a single render tick
+  const symbolBusyRef = useRef(false)
+  const paperBusyRef = useRef(false)
+  const toggleBusyRef = useRef(false)
 
   // Track last alerted opportunity & halt state so sounds only fire on new events
   const lastOppKeyRef = useRef<string | null>(null)
@@ -57,6 +63,7 @@ export default function App() {
   const closeSettings = useCallback(() => setSettingsOpen(false), [])
 
   const applyIncomingState = useCallback((data: ArbState) => {
+    setExchangeLabels(data.exchange_labels)
     setState(data)
     setConnected(true)
     setLastUpdate(new Date())
@@ -80,13 +87,39 @@ export default function App() {
     }
   }, [])
 
-  /* Subscribe via Server-Sent Events (/api/stream) with automatic sequential polling fallback. */
+  const applyMarketDelta = useCallback((delta: MarketDeltaEvent) => {
+    setState((prev) => {
+      if (!prev) return prev
+      return {
+        ...prev,
+        now: delta.now,
+        ticks: delta.ticks,
+        spreads: delta.spreads,
+        exchange_health: delta.exchange_health ?? prev.exchange_health,
+        recording: delta.recording ?? prev.recording,
+      }
+    })
+    setConnected(true)
+    setLastUpdate(new Date())
+  }, [])
+
+  /* Subscribe via Server-Sent Events (/api/stream) with polling fallback and periodic SSE reconnect. */
   useEffect(() => {
     let cancelled = false
     let es: EventSource | null = null
     let pollTimer: number | undefined
+    let retrySseTimer: number | undefined
     let activeController: AbortController | null = null
     let sseErrors = 0
+
+    function stopPolling() {
+      if (pollTimer !== undefined) {
+        window.clearTimeout(pollTimer)
+        pollTimer = undefined
+      }
+      activeController?.abort()
+      activeController = null
+    }
 
     async function pollTick() {
       const seq = ++stateSeq.current
@@ -101,24 +134,42 @@ export default function App() {
         if (!cancelled && seq === stateSeq.current) setConnected(false)
       } finally {
         activeController = null
-        if (!cancelled) {
+        if (!cancelled && es === null) {
           pollTimer = window.setTimeout(pollTick, 1000)
         }
       }
     }
 
     function startPolling() {
-      if (cancelled || pollTimer !== undefined) return
+      if (cancelled) return
       setStreamMode('poll')
-      void pollTick()
+      if (pollTimer === undefined) {
+        void pollTick()
+      }
+      if (typeof EventSource === 'function' && retrySseTimer === undefined) {
+        retrySseTimer = window.setTimeout(() => {
+          retrySseTimer = undefined
+          if (!cancelled) connectSse()
+        }, SSE_RETRY_INTERVAL_MS)
+      }
     }
 
-    if (typeof EventSource === 'function') {
+    function connectSse() {
+      if (cancelled || typeof EventSource !== 'function') {
+        startPolling()
+        return
+      }
+      if (es) {
+        es.close()
+        es = null
+      }
+      sseErrors = 0
       try {
         es = new EventSource('/api/stream')
         es.onopen = () => {
           if (cancelled) return
           sseErrors = 0
+          stopPolling()
           setStreamMode('sse')
           setConnected(true)
         }
@@ -133,6 +184,16 @@ export default function App() {
             // Ignore malformed SSE frame
           }
         }
+        es.addEventListener('market', (evt) => {
+          if (cancelled) return
+          try {
+            const delta = JSON.parse((evt as MessageEvent<string>).data) as MarketDeltaEvent
+            if (!delta || !delta.ticks) return
+            applyMarketDelta(delta)
+          } catch {
+            // Ignore malformed market delta frame
+          }
+        })
         es.onerror = () => {
           if (cancelled) return
           sseErrors += 1
@@ -146,23 +207,23 @@ export default function App() {
       } catch {
         startPolling()
       }
-    } else {
-      startPolling()
     }
+
+    connectSse()
 
     return () => {
       cancelled = true
       es?.close()
-      activeController?.abort()
-      if (pollTimer !== undefined) window.clearTimeout(pollTimer)
+      stopPolling()
+      if (retrySseTimer !== undefined) window.clearTimeout(retrySseTimer)
     }
-  }, [applyIncomingState])
+  }, [applyIncomingState, applyMarketDelta])
 
   /** Force one immediate state refresh (used after mutations). */
   const refresh = useCallback(async () => {
     const seq = ++stateSeq.current
     try {
-      const res = await fetch('/api/state')
+      const res = await fetchWithTimeout('/api/state', {}, 8_000)
       if (!res.ok) return
       const data = await safeJson<ArbState>(res)
       if (seq !== stateSeq.current || !data.paper) return
@@ -172,63 +233,62 @@ export default function App() {
     }
   }, [applyIncomingState])
 
-  const addSymbol = useCallback(
-    async (sym: string): Promise<boolean> => {
-      if (!sym || symbolBusy) return false
-      setSymbolBusy(true)
-      setSymbolError(null)
-      try {
-        const res = await fetch('/api/symbols', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ symbol: sym }),
-        })
-        const data = await safeJson<{ detail?: string; symbols?: string[] }>(res)
-        if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
-        if (Array.isArray(data.symbols)) {
-          setState((prev) => (prev ? { ...prev, symbols: data.symbols! } : prev))
-        }
-        return true
-      } catch (e) {
-        setSymbolError(e instanceof Error ? e.message : String(e))
-        return false
-      } finally {
-        setSymbolBusy(false)
+  const addSymbol = useCallback(async (sym: string): Promise<boolean> => {
+    if (!sym || symbolBusyRef.current) return false
+    symbolBusyRef.current = true
+    setSymbolBusy(true)
+    setSymbolError(null)
+    try {
+      const res = await fetchWithTimeout('/api/symbols', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ symbol: sym }),
+      })
+      const data = await safeJson<{ detail?: string; symbols?: string[] }>(res)
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
+      if (Array.isArray(data.symbols)) {
+        setState((prev) => (prev ? { ...prev, symbols: data.symbols! } : prev))
       }
-    },
-    [symbolBusy],
-  )
+      return true
+    } catch (e) {
+      setSymbolError(e instanceof Error ? e.message : String(e))
+      return false
+    } finally {
+      symbolBusyRef.current = false
+      setSymbolBusy(false)
+    }
+  }, [])
 
-  const removeSymbol = useCallback(
-    async (sym: string) => {
-      if (symbolBusy) return
-      setSymbolBusy(true)
-      setSymbolError(null)
-      try {
-        const res = await fetch(`/api/symbols?symbol=${encodeURIComponent(sym)}`, {
-          method: 'DELETE',
-        })
-        const data = await safeJson<{ detail?: string; symbols?: string[] }>(res)
-        if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
-        if (Array.isArray(data.symbols)) {
-          setState((prev) => (prev ? { ...prev, symbols: data.symbols! } : prev))
-        }
-      } catch (e) {
-        setSymbolError(e instanceof Error ? e.message : String(e))
-      } finally {
-        setSymbolBusy(false)
+  const removeSymbol = useCallback(async (sym: string) => {
+    if (symbolBusyRef.current) return
+    symbolBusyRef.current = true
+    setSymbolBusy(true)
+    setSymbolError(null)
+    try {
+      const res = await fetchWithTimeout(`/api/symbols?symbol=${encodeURIComponent(sym)}`, {
+        method: 'DELETE',
+      })
+      const data = await safeJson<{ detail?: string; symbols?: string[] }>(res)
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`)
+      if (Array.isArray(data.symbols)) {
+        setState((prev) => (prev ? { ...prev, symbols: data.symbols! } : prev))
       }
-    },
-    [symbolBusy],
-  )
+    } catch (e) {
+      setSymbolError(e instanceof Error ? e.message : String(e))
+    } finally {
+      symbolBusyRef.current = false
+      setSymbolBusy(false)
+    }
+  }, [])
 
   const paperAction = useCallback(
     async (endpoint: string, body?: object): Promise<boolean> => {
-      if (paperBusy) return false
+      if (paperBusyRef.current) return false
+      paperBusyRef.current = true
       setPaperBusy(true)
       setPaperError(null)
       try {
-        const res = await fetch(`/api/paper/${endpoint}`, {
+        const res = await fetchWithTimeout(`/api/paper/${endpoint}`, {
           method: 'POST',
           headers: body ? { 'Content-Type': 'application/json' } : undefined,
           body: body ? JSON.stringify(body) : undefined,
@@ -241,21 +301,23 @@ export default function App() {
         setPaperError(e instanceof Error ? e.message : String(e))
         return false
       } finally {
+        paperBusyRef.current = false
         setPaperBusy(false)
       }
     },
-    [paperBusy, refresh],
+    [refresh],
   )
 
   const handleRebalance = useCallback(() => paperAction('rebalance'), [paperAction])
 
   const toggleTrading = useCallback(
     async (kind: 'symbol' | 'exchange', key: string, enabled: boolean) => {
-      if (toggleBusy) return
+      if (toggleBusyRef.current) return
+      toggleBusyRef.current = true
       setToggleBusy(true)
       setPaperError(null)
       try {
-        const res = await fetch('/api/paper/trading-toggle', {
+        const res = await fetchWithTimeout('/api/paper/trading-toggle', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ kind, key, enabled }),
@@ -268,10 +330,11 @@ export default function App() {
       } catch (e) {
         setPaperError(e instanceof Error ? e.message : String(e))
       } finally {
+        toggleBusyRef.current = false
         setToggleBusy(false)
       }
     },
-    [toggleBusy, refresh],
+    [refresh],
   )
 
   const exchanges = state?.exchanges ?? EMPTY_LIST
@@ -281,14 +344,22 @@ export default function App() {
   const visibleOpportunities = state?.opportunities ?? EMPTY_OPPS
   const trades = state?.paper.trades ?? []
 
-  const bestOpp = useMemo(
-    () =>
-      visibleOpportunities.reduce<Spread | null>(
-        (best, o) => (best === null || num(o.net_bps) > num(best.net_bps) ? o : best),
-        null,
-      ),
-    [visibleOpportunities],
-  )
+  // Derive HeroStrip directly from live cross-exchange spreads so stale historical opportunities never masquerade as live
+  const bestLiveSpread = useMemo(() => {
+    const disabledSymSet = new Set(disabledSymbols)
+    const disabledExSet = new Set(disabledExchanges)
+    let best: Spread | null = null
+    for (const [sym, spreads] of Object.entries(state?.spreads ?? {})) {
+      if (disabledSymSet.has(sym)) continue
+      for (const s of spreads) {
+        if (disabledExSet.has(s.buy_exchange) || disabledExSet.has(s.sell_exchange)) continue
+        if (best === null || num(s.net_bps) > num(best.net_bps)) {
+          best = s
+        }
+      }
+    }
+    return best
+  }, [state?.spreads, disabledSymbols, disabledExchanges])
 
   const bestBySymbol = useMemo(() => {
     const out: Record<string, { spread: number; leg: string }> = {}
@@ -328,7 +399,7 @@ export default function App() {
       <div className="layout">
         <main className="layout__left">
           <HeroStrip
-            bestOpp={bestOpp}
+            bestLiveSpread={bestLiveSpread}
             thresholdBps={state?.threshold_bps ?? null}
             paper={state?.paper ?? null}
           />
@@ -431,20 +502,20 @@ export default function App() {
             </div>
           )}
 
-          {activeTab === 'backtest' && (
-            <div
-              role="tabpanel"
-              id="panel-backtest"
-              aria-labelledby="tab-backtest"
-              className="workbench-panel"
-            >
-              <ReplayPanel
-                presets={state?.presets ?? []}
-                recordingStatus={state?.recording}
-                onRefreshState={refresh}
-              />
-            </div>
-          )}
+          {/* Keep ReplayPanel mounted across tab switches so run comparison & inputs persist */}
+          <div
+            role="tabpanel"
+            id="panel-backtest"
+            aria-labelledby="tab-backtest"
+            className="workbench-panel"
+            hidden={activeTab !== 'backtest'}
+          >
+            <ReplayPanel
+              presets={state?.presets ?? []}
+              recordingStatus={state?.recording}
+              onRefreshState={refresh}
+            />
+          </div>
         </main>
 
         <PaperSidebar

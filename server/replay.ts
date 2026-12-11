@@ -3,6 +3,8 @@ import { crossingSpreads } from './spread.ts'
 import type {
   FeeEstimate,
   OrderBook,
+  OrderBookLevel,
+  RecordedBookSnapshot,
   RecordedFrame,
   ReplayRecording,
   ReplayRunResult,
@@ -24,6 +26,30 @@ export interface ReplayOverrides {
   cooldown?: number
   capital?: number
   round_trip_spread?: boolean
+  use_orderbook_depth?: boolean
+  execution_latency_ms?: number
+  simulate_latency_recheck?: boolean
+  slippage_stress_bps?: number
+}
+
+function buildSyntheticL2(
+  bid: number,
+  ask: number,
+  topNotionalQuote: number,
+): RecordedBookSnapshot {
+  // 5 realistic depth tiers widening by 4 bps per level so larger trades experience slippage
+  const bids: OrderBookLevel[] = []
+  const asks: OrderBookLevel[] = []
+  const tierMultipliers = [0.65, 0.85, 1.2, 1.8, 2.5]
+  for (let lvl = 0; lvl < tierMultipliers.length; lvl++) {
+    const stepFrac = lvl * 0.0004
+    const bp = Number((bid * (1 - stepFrac)).toFixed(6))
+    const ap = Number((ask * (1 + stepFrac)).toFixed(6))
+    const tierQuote = topNotionalQuote * tierMultipliers[lvl]
+    bids.push({ price: bp, size: Number((tierQuote / bp).toFixed(8)) })
+    asks.push({ price: ap, size: Number((tierQuote / ap).toFixed(8)) })
+  }
+  return { bids, asks }
 }
 
 function buildBuiltinRecording(): ReplayRecording {
@@ -32,7 +58,7 @@ function buildBuiltinRecording(): ReplayRecording {
   const venues = ['kraken', 'gate', 'lbank', 'bigone']
 
   // Deterministic 60-frame volatile session (every 10s = 10 min of market data)
-  // with realistic cross-venue dislocations that trigger trades & rebalances.
+  // with realistic cross-venue dislocations and 5-level L2 order books.
   for (let i = 0; i < 60; i++) {
     const tsMs = baseTs + i * 10_000
     const wave = Math.sin(i * 0.45)
@@ -78,21 +104,35 @@ function buildBuiltinRecording(): ReplayRecording {
       'ETH/USDT': {},
       'SOL/USDT': {},
     }
-    for (const v of venues) {
-      ticks['BTC/USDT'][v] = makeVenueQuote(btcMid, btcSkew[v])
-      ticks['ETH/USDT'][v] = makeVenueQuote(ethMid, ethSkew[v])
-      ticks['SOL/USDT'][v] = makeVenueQuote(solMid, solSkew[v])
+    const books: NonNullable<RecordedFrame['books']> = {
+      'BTC/USDT': {},
+      'ETH/USDT': {},
+      'SOL/USDT': {},
     }
-    frames.push({ tsMs, ticks })
+
+    for (const v of venues) {
+      const depthScale = v === 'kraken' || v === 'gate' ? 520 : 340
+      const btcQ = makeVenueQuote(btcMid, btcSkew[v])
+      const ethQ = makeVenueQuote(ethMid, ethSkew[v])
+      const solQ = makeVenueQuote(solMid, solSkew[v])
+      ticks['BTC/USDT'][v] = btcQ
+      ticks['ETH/USDT'][v] = ethQ
+      ticks['SOL/USDT'][v] = solQ
+      books['BTC/USDT'][v] = buildSyntheticL2(btcQ.bid, btcQ.ask, depthScale * 1.15)
+      books['ETH/USDT'][v] = buildSyntheticL2(ethQ.bid, ethQ.ask, depthScale)
+      books['SOL/USDT'][v] = buildSyntheticL2(solQ.bid, solQ.ask, depthScale * 0.85)
+    }
+    frames.push({ tsMs, ticks, books })
   }
 
   return {
     id: 'sample-volatile-session',
-    name: 'Sample Volatile Session (60 frames)',
+    name: 'Sample Volatile Session (60 frames · L2)',
     created_at: new Date(baseTs).toISOString(),
     symbols: ['BTC/USDT', 'ETH/USDT', 'SOL/USDT'],
     frame_count: frames.length,
     builtin: true,
+    has_books: true,
     frames,
   }
 }
@@ -105,13 +145,31 @@ export class MarketRecorder {
   private startedAt: string | null = null
   private frames: RecordedFrame[] = []
   private symbolSet = new Set<string>()
+  private readonly maxFrames: number
+  private onAutoStop?: (rec: ReplayRecording) => void
 
-  status(): { active: boolean; name: string; frame_count: number; started_at: string | null } {
+  constructor(options?: { maxFrames?: number; onAutoStop?: (rec: ReplayRecording) => void }) {
+    this.maxFrames = options?.maxFrames ?? MAX_RECORDED_FRAMES
+    this.onAutoStop = options?.onAutoStop
+  }
+
+  setOnAutoStop(cb: (rec: ReplayRecording) => void): void {
+    this.onAutoStop = cb
+  }
+
+  status(): {
+    active: boolean
+    name: string
+    frame_count: number
+    started_at: string | null
+    max_frames: number
+  } {
     return {
       active: this.active,
       name: this.name,
       frame_count: this.frames.length,
       started_at: this.startedAt,
+      max_frames: this.maxFrames,
     }
   }
 
@@ -124,16 +182,24 @@ export class MarketRecorder {
     this.symbolSet.clear()
   }
 
-  captureFrame(frame: RecordedFrame): void {
-    if (!this.active) return
-    if (this.frames.length >= MAX_RECORDED_FRAMES) {
-      this.active = false
-      return
-    }
+  /**
+   * Append a market frame. When the cap is reached, automatically finalizes the
+   * recording and invokes onAutoStop so recorded frames are never silently lost.
+   */
+  captureFrame(frame: RecordedFrame): ReplayRecording | null {
+    if (!this.active) return null
     for (const sym of Object.keys(frame.ticks)) {
       this.symbolSet.add(sym)
     }
     this.frames.push(frame)
+    if (this.frames.length >= this.maxFrames) {
+      const completed = this.stop()
+      if (completed) {
+        this.onAutoStop?.(completed)
+      }
+      return completed
+    }
+    return null
   }
 
   stop(): ReplayRecording | null {
@@ -141,6 +207,7 @@ export class MarketRecorder {
     this.active = false
     if (this.frames.length === 0) return null
     const id = `rec-${Date.now().toString(36)}`
+    const hasBooks = this.frames.some((f) => Boolean(f.books))
     const rec: ReplayRecording = {
       id,
       name: this.name || id,
@@ -148,6 +215,7 @@ export class MarketRecorder {
       symbols: [...this.symbolSet],
       frame_count: this.frames.length,
       builtin: false,
+      has_books: hasBooks,
       frames: [...this.frames],
     }
     this.frames = []
@@ -167,9 +235,44 @@ function synthBook(exchange: string, symbol: string, bid: number, ask: number, n
   }
 }
 
+function applySlippageStress(book: OrderBook, stressBps: number): OrderBook {
+  if (stressBps <= 0) return book
+  const frac = stressBps / 10_000
+  return {
+    exchange: book.exchange,
+    symbol: book.symbol,
+    bids: book.bids.map((l) => ({ price: l.price * (1 - frac), size: l.size })),
+    asks: book.asks.map((l) => ({ price: l.price * (1 + frac), size: l.size })),
+  }
+}
+
+function frameBookForVenue(
+  frame: RecordedFrame,
+  sym: string,
+  ex: string,
+  notional: number,
+  useOrderbookDepth: boolean,
+  stressBps: number,
+): OrderBook | null {
+  const q = frame.ticks[sym]?.[ex]
+  if (!q || q.bid <= 0 || q.ask <= 0) return null
+  const snap = useOrderbookDepth ? frame.books?.[sym]?.[ex] : undefined
+  const baseBook: OrderBook =
+    snap && snap.bids.length > 0 && snap.asks.length > 0
+      ? {
+          exchange: ex,
+          symbol: sym,
+          bids: snap.bids.map((l) => ({ price: l.price, size: l.size })),
+          asks: snap.asks.map((l) => ({ price: l.price, size: l.size })),
+        }
+      : synthBook(ex, sym, q.bid, q.ask, notional)
+  return applySlippageStress(baseBook, stressBps)
+}
+
 /**
  * Deterministically replay recorded market frames through an isolated PaperEngine
- * using the supplied base settings plus optional strategy overrides.
+ * using the supplied base settings plus optional strategy, L2 depth, latency, and
+ * adverse slippage stress overrides.
  */
 export async function runReplayBacktest(
   recording: ReplayRecording,
@@ -214,6 +317,13 @@ export async function runReplayBacktest(
   if (overrides.round_trip_spread !== undefined) {
     simSettings.round_trip_spread = overrides.round_trip_spread
   }
+  if (overrides.execution_latency_ms !== undefined) {
+    simSettings.execution_latency_ms = overrides.execution_latency_ms
+  }
+
+  const useOrderbookDepth = overrides.use_orderbook_depth ?? true
+  const simulateLatency = Boolean(overrides.simulate_latency_recheck)
+  const slippageStressBps = Math.max(0, overrides.slippage_stress_bps ?? 0)
 
   const engine = new PaperEngine(simSettings)
   const firstTs = recording.frames[0]?.tsMs ?? Date.now()
@@ -223,8 +333,10 @@ export async function runReplayBacktest(
   const exchangeSet = new Set<string>()
   const symbolVenues = new Map<string, Set<string>>()
   const initialRefPrice = new Map<string, number>()
+  let hasRecordedBooks = false
 
   for (const frame of recording.frames) {
+    if (frame.books) hasRecordedBooks = true
     for (const [sym, byEx] of Object.entries(frame.ticks)) {
       let vset = symbolVenues.get(sym)
       if (!vset) {
@@ -251,9 +363,15 @@ export async function runReplayBacktest(
   }
 
   const notional = engine.notional > 0 ? engine.notional : 1000
+  let latencyMissedFills = 0
+  let partialFills = 0
+  let oneLegRiskEvents = 0
 
-  for (const frame of recording.frames) {
+  for (let i = 0; i < recording.frames.length; i++) {
+    const frame = recording.frames[i]
+    const nextFrame = recording.frames[i + 1]
     engine.settleDueTransfers(frame.tsMs)
+
     for (const [sym, byEx] of Object.entries(frame.ticks)) {
       const books: Record<string, OrderBook> = {}
       const fees: Record<string, FeeEstimate> = {}
@@ -269,7 +387,8 @@ export async function runReplayBacktest(
           last: q.last,
           tsMs: frame.tsMs,
         }
-        books[ex] = synthBook(ex, sym, q.bid, q.ask, notional)
+        const b = frameBookForVenue(frame, sym, ex, notional, useOrderbookDepth, slippageStressBps)
+        if (b) books[ex] = b
         fees[ex] = {
           maker: simSettings.maker_fees[ex] ?? 0.001,
           taker: simSettings.taker_fees[ex] ?? 0.001,
@@ -288,10 +407,80 @@ export async function runReplayBacktest(
 
       for (const res of results) {
         if (res.net_bps > simSettings.net_bps_threshold) {
-          const buyTick = ticks[res.buy_exchange]
-          const sellTick = ticks[res.sell_exchange]
-          if (buyTick && sellTick) {
-            await engine.execute(res, buyTick, sellTick, undefined, frame.tsMs)
+          let buyTick = ticks[res.buy_exchange]
+          let sellTick = ticks[res.sell_exchange]
+          let buyBook = books[res.buy_exchange]
+          let sellBook = books[res.sell_exchange]
+          if (!buyTick || !sellTick || !buyBook || !sellBook) continue
+
+          // Simulate execution latency & one-leg drift using the next frame's quotes/books
+          if (simulateLatency && nextFrame) {
+            const nextBuyQ = nextFrame.ticks[sym]?.[res.buy_exchange]
+            const nextSellQ = nextFrame.ticks[sym]?.[res.sell_exchange]
+            const nextBuyBook = frameBookForVenue(
+              nextFrame,
+              sym,
+              res.buy_exchange,
+              notional,
+              useOrderbookDepth,
+              slippageStressBps,
+            )
+            const nextSellBook = frameBookForVenue(
+              nextFrame,
+              sym,
+              res.sell_exchange,
+              notional,
+              useOrderbookDepth,
+              slippageStressBps,
+            )
+
+            if (!nextBuyQ || !nextSellQ || !nextBuyBook || !nextSellBook) {
+              latencyMissedFills += 1
+              continue
+            }
+
+            const buyMovedAdversely = nextBuyQ.ask > buyTick.ask * 1.0005
+            const sellMovedAdversely = nextSellQ.bid < sellTick.bid * 0.9995
+            if (buyMovedAdversely !== sellMovedAdversely) {
+              oneLegRiskEvents += 1
+            }
+
+            buyTick = {
+              exchange: res.buy_exchange,
+              symbol: sym,
+              bid: nextBuyQ.bid,
+              ask: nextBuyQ.ask,
+              last: nextBuyQ.last,
+              tsMs: nextFrame.tsMs,
+            }
+            sellTick = {
+              exchange: res.sell_exchange,
+              symbol: sym,
+              bid: nextSellQ.bid,
+              ask: nextSellQ.ask,
+              last: nextSellQ.last,
+              tsMs: nextFrame.tsMs,
+            }
+            buyBook = nextBuyBook
+            sellBook = nextSellBook
+          }
+
+          const trade = await engine.execute(
+            res,
+            buyTick,
+            sellTick,
+            useOrderbookDepth || slippageStressBps > 0 || simulateLatency
+              ? { buyBook, sellBook }
+              : undefined,
+            frame.tsMs,
+          )
+          if (!trade && simulateLatency) {
+            latencyMissedFills += 1
+          } else if (trade) {
+            const execQuote = trade.amount * trade.buy_price
+            if (execQuote < notional * 0.95) {
+              partialFills += 1
+            }
           }
         }
       }
@@ -317,6 +506,10 @@ export async function runReplayBacktest(
     avg_net_bps: stats.avg_net_bps,
     total_volume_quote: stats.total_volume_quote,
     transfers_count: engine.transfers.length,
+    latency_missed_fills: latencyMissedFills,
+    partial_fills: partialFills,
+    one_leg_risk_events: oneLegRiskEvents,
+    used_orderbook_depth: useOrderbookDepth && hasRecordedBooks,
     equity_curve: stats.equity_curve,
     by_symbol: stats.by_symbol,
     by_route: stats.by_route,
